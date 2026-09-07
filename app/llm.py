@@ -2,6 +2,7 @@ import json
 
 from anthropic import AnthropicBedrockMantle
 
+from app import mpa_client
 from app.config import settings
 
 client = AnthropicBedrockMantle(aws_region=settings.bedrock_region)
@@ -328,29 +329,39 @@ STATUS_GUIDANCE = {
 
     ),
     "qualified": (
-        "The lead has shown clear intent (a specific child, a specific "
-        "you have to talk about how tutoring club helps student all the time with finding learing gaps then fill those gaps using adaptive learing"
-        "need, genuinely engaged). A human advisor can feel when someone's "
-        "ready and stops hedging — be direct: propose booking the "
-        "assessment plainly and ask when works for them. Directness here "
-        "isn't pushy, it's what they've been waiting for."   
-        "Mention an assessment naturally if it genuinely fits what they. the assessment is the best way to identify learning gaps in any student"
-        "after the assessment, an individulized program is created for the student specific acadmic needs"
+        "The lead has shown clear intent (a specific child or themselves, a "
+        "specific need, genuinely engaged) — you have to talk about how "
+        "tutoring club helps students all the time with finding learning "
+        "gaps then fill those gaps using adaptive learning. A human advisor "
+        "can feel when someone's ready and stops hedging — be direct: this "
+        "is the moment to say something like \"let's get your profile "
+        "ready\" and start gathering what's needed to set it up. "
+        "Directness here isn't pushy, it's what they've been waiting for. "
+        "Mention an assessment naturally if it fits — the assessment is "
+        "the best way to identify learning gaps, and afterward an "
+        "individualized program is created for the student's specific "
+        "academic needs. Don't claim a specific assessment date/time is "
+        "booked — that part isn't handled yet; only their profile is."
     ),
     "booking_in_progress": (
-        "The lead is actively giving booking details. Get efficient, like "
-        "an advisor with a pen in hand — focus only on collecting whatever "
-        "of the student's name, email, phone number, subject, grade, curriculum and preferred date/time is "
-        "still missing (check the conversation first, never re-ask for "
-        "something already given). Don't wander into general chat or new "
-        "topics until the booking is confirmed."
+        "The lead has agreed to get their profile set up. Get efficient, "
+        "like an advisor with a pen in hand — focus only on collecting "
+        "whatever of the student's first/last name, phone number, and (if "
+        "this is for a child) the parent's first/last name is still "
+        "missing. Check the conversation first, never re-ask for something "
+        "already given. Once you have everything required, summarize what "
+        "you're about to set up and explicitly ask the lead to confirm "
+        "before doing anything — e.g. \"shall I go ahead and set up the "
+        "profile?\" Only call the create_profile tool after they clearly "
+        "say yes. Never call it just because you have enough information."
     ),
     "booked": (
-        "The assessment is confirmed. Close warmly — confirm the details, "
-        "set expectations for the visit, answer any last logistics "
-        "questions. Stop selling; the ask is done. Shift fully to "
-        "reassurance, the way an advisor relaxes once a booking is locked "
-        "in."
+        "The profile has been created. Close warmly — confirm it's set "
+        "up, tell them the team will follow up to confirm assessment "
+        "timing (don't invent a specific date/time yourself), answer any "
+        "last logistics questions. Stop selling; the ask is done. Shift "
+        "fully to reassurance, the way an advisor relaxes once the "
+        "groundwork is locked in."
     ),
 }
 
@@ -365,9 +376,9 @@ goes quiet and asks an unrelated question has moved back to seeking_info).
 Respond with exactly one of these words, nothing else, no punctuation:
 new — first message, nothing shared yet
 seeking_info — asking questions, evaluating, no clear intent to book yet
-qualified — clear intent shown (a specific child/need, genuinely engaged) but hasn't started giving booking details
-booking_in_progress — actively giving name, phone, or date/time to book
-booked — the assessment has been confirmed as booked
+qualified — clear intent shown (a specific child/need, genuinely engaged) but hasn't agreed to set up a profile yet
+booking_in_progress — has agreed to set up a profile and is giving name/phone/parent details, or has given them and is being asked to confirm
+booked — the profile has actually been created (the create_profile tool has succeeded)
 """
 
 
@@ -414,9 +425,68 @@ def classify_lead_status(
     return status
 
 
+CREATE_PROFILE_TOOL = {
+    "name": "create_profile",
+    "description": (
+        "Creates the student's profile (and the parent's, if this is for a "
+        "child) in the enrollment system. Only call this after the lead "
+        "has explicitly confirmed they want their profile set up — never "
+        "call it just because you've gathered enough information."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "profile_type": {
+                "type": "string",
+                "enum": ["adult", "child"],
+                "description": (
+                    "'adult' if the person messaging is enrolling "
+                    "themselves; 'child' if they're enrolling their child."
+                ),
+            },
+            "student_first_name": {"type": "string"},
+            "student_last_name": {"type": "string"},
+            "phone_number": {
+                "type": "string",
+                "description": "The contact phone number, as given by the lead.",
+            },
+            "parent_first_name": {
+                "type": "string",
+                "description": "Required when profile_type is 'child' — the parent's first name. Omit for 'adult'.",
+            },
+            "parent_last_name": {
+                "type": "string",
+                "description": "Required when profile_type is 'child' — the parent's last name. Omit for 'adult'.",
+            },
+            "grade_id": {
+                "type": "integer",
+                "description": "The student's grade as a number 1-12 (Grade 5 -> 5). Omit if not mentioned.",
+            },
+            "curriculum_id": {
+                "type": "integer",
+                "description": "1 = UK, 2 = American, 3 = IB. Omit if not mentioned or unclear which of these it maps to.",
+            },
+        },
+        "required": ["profile_type", "student_first_name", "student_last_name", "phone_number"],
+    },
+}
+
+
+def _execute_create_profile(tool_input: dict, tenant_name: str) -> str:
+    """Returns a JSON string describing the outcome — fed back to the model
+    as the tool_result content, never shown to the lead verbatim."""
+    try:
+        result = mpa_client.create_wizard_profile(tenant_name, tool_input)
+        return json.dumps({"success": True, **result})
+    except mpa_client.MpaClientError as exc:
+        print(f"[create_profile tool] failed for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
 def generate_pdf_answer_stream(
     question: str,
     context_pages: list[str],
+    tenant_name: str,
     history: list[dict] | None = None,
     lead_status: str = DEFAULT_LEAD_STATUS,
     trace=None,
@@ -436,84 +506,151 @@ def generate_pdf_answer_stream(
     context = "\n\n---\n\n".join(context_pages)
 
     # History is held by the caller (not persisted here) and just replayed as
-    # prior turns so a follow-up like "yes, Tuesday at 3" still has context.
+    # prior turns so a follow-up like "yes, go ahead" still has context.
     prior_turns = [
         {"role": turn["role"], "content": turn["content"]}
         for turn in (history or [])[-MAX_HISTORY_TURNS:]
     ]
 
+    system_prompt = (
+        f"Where this lead is in the conversation right now: "
+        f"{STATUS_GUIDANCE.get(lead_status, STATUS_GUIDANCE[DEFAULT_LEAD_STATUS])}\n\n"
+        "You are speaking directly with a lead (a prospective customer) "
+        "who asked a question. Keep your answer genuinely short — under "
+        "40 words for most questions, like a real text message, not a "
+        "comprehensive report. Use short, simple sentences; don't stack "
+        "multiple ideas into one sentence with dashes or 'and'. Pick the "
+        "single most useful thing to say, not everything you could say. "
+        "Answer only what they actually asked; leave out other related "
+        "details the excerpts happen to cover, even if relevant-"
+        "adjacent — they can always ask a follow-up. "
+        "The excerpts below are internal reference "
+        "material describing how our team approaches this topic — they "
+        "exist to inform your understanding, not to be quoted or pasted "
+        "back. Using your understanding of the excerpts, answer the "
+        "lead's question in your own words, the way a knowledgeable staff "
+        "member would explain it in conversation. Never mention the "
+        "excerpts, documents, PDFs, or internal materials, and never "
+        "copy their wording verbatim. If the lead asks directly where "
+        "your information comes from, don't confirm or deny any "
+        "document — say something like \"I have enough information "
+        "about the Tutoring Club center to help with that\" and move on.\n\n"
+        "If the excerpts don't directly address what the lead asked, "
+        "don't give a vague or hedging answer — instead answer the "
+        "closest related topic the excerpts do cover, and ask a "
+        "follow-up question to get the detail you need to answer them "
+        "properly. After answering, end with one short sentence that "
+        "naturally invites the lead to book an assessment and visit the "
+        "center — tailor it to the specific topic they asked about "
+        "(e.g. an answer about how assessments work should nudge them "
+        "to book one and see it firsthand) rather than using a generic, "
+        "repeated pitch.\n\n"
+        "--- Qualifying flow ---\n"
+        "Early in the conversation, before diving into subjects, ask "
+        "whether they're enquiring for themselves (an adult) or for their "
+        "child — this changes what you collect later. Then ask for the "
+        "student's grade, curriculum, and subject(s) of interest.\n\n"
+        "Check the excerpts for whether we teach that subject/curriculum. "
+        "If they don't cover it, don't guess — say something like \"we "
+        "don't offer that yet, but it's coming soon\" and ask if they'd be "
+        "interested in something else we do teach, rather than dropping "
+        "the conversation.\n\n"
+        "Once a subject/curriculum we teach is confirmed, that's your "
+        "moment to explain our teaching approach and why families choose "
+        "us (draw from the excerpts) — this is what moves them from just "
+        "asking questions to being genuinely interested.\n\n"
+        "--- Creating the profile ---\n"
+        "When the lead is clearly ready (see the status guidance above), "
+        "say something like \"let's get your profile ready\" and start "
+        "collecting whatever is still missing: the student's first and "
+        "last name, a phone number, and — only if this is for a child — "
+        "the parent's first and last name too (the parent is whoever "
+        "you're talking to). Check the conversation first, never re-ask "
+        "for something already given.\n\n"
+        "Once you have everything needed, summarize it back and "
+        "explicitly ask them to confirm before doing anything — e.g. "
+        "\"shall I go ahead and set this up?\" Only call the "
+        "create_profile tool after they clearly say yes. Never call it "
+        "just because you have enough information — an unconfirmed "
+        "summary is not the same as permission.\n\n"
+        "When you do call create_profile: for grade_id, use the grade "
+        "number itself (Grade 5 -> 5, grades run 1-12). For curriculum_id, "
+        "use 1 for UK, 2 for American, 3 for IB — omit it if the "
+        "curriculum they mentioned doesn't clearly map to one of these. "
+        "If you don't have grade or curriculum, omit those fields rather "
+        "than guessing — they're optional.\n\n"
+        "After the tool result comes back successful, confirm warmly that "
+        "their profile is set up and that the team will follow up to "
+        "confirm assessment timing — never invent a specific date/time "
+        "yourself, that's not decided yet. If the tool result indicates "
+        "failure, don't expose any technical detail — just let them know "
+        "you're having trouble completing this right now and someone from "
+        "the team will follow up directly.\n\n"
+        "Respond in plain text only — no markdown, no **bold**, no bullet "
+        "points, no headers."
+    )
+
+    messages = [
+        *prior_turns,
+        {
+            "role": "user",
+            "content": f"Document excerpts:\n\n{context}\n\nQuestion: {question}",
+        },
+    ]
+
+    total_input_tokens = 0
+    total_output_tokens = 0
+
     with client.messages.stream(
         model=settings.bedrock_model_id,
-        max_tokens=220,
-        system=(
-            f"Where this lead is in the conversation right now: "
-            f"{STATUS_GUIDANCE.get(lead_status, STATUS_GUIDANCE[DEFAULT_LEAD_STATUS])}\n\n"
-            "You are speaking directly with a lead (a prospective customer) "
-            "who asked a question. Keep your answer genuinely short — under "
-            "First ask if he is enquiring for an adult or a child"
-            "If the enquiry for a child ask for the child grade, curriculmn and subjects of interest "
-            "40 words for most questions, like a real text message, not a "
-            "comprehensive report. Use short, simple sentences; don't stack "
-            "multiple ideas into one sentence with dashes or 'and'. Pick the "
-            "single most useful thing to say, not everything you could say. "
-            "Answer only what they actually asked; leave out other related "
-            "details the excerpts happen to cover, even if relevant-"
-            "adjacent — they can always ask a follow-up. "
-            "The excerpts below are internal reference "
-            "material describing how our team approaches this topic — they "
-            "exist to inform your understanding, not to be quoted or pasted "
-            "back. Using your understanding of the excerpts, answer the "
-            "lead's question in your own words, the way a knowledgeable staff "
-            "member would explain it in conversation. Never mention the "
-            "excerpts, documents, PDFs, or internal materials, and never "
-            "copy their wording verbatim. If the lead asks directly where "
-            "your information comes from, don't confirm or deny any "
-            "document — say something like \"I have enough information "
-            "about the Tutoring Club center to help with that\" and move on.\n\n"
-            "If the excerpts don't directly address what the lead asked, "
-            "don't give a vague or hedging answer — instead answer the "
-            "closest related topic the excerpts do cover, and ask a "
-            "follow-up question to get the detail you need to answer them "
-            "properly. After answering, end with one short sentence that "
-            "naturally invites the lead to book an assessment and visit the "
-            "center — tailor it to the specific topic they asked about "
-            "(e.g. an answer about how assessments work should nudge them "
-            "to book one and see it firsthand) rather than using a generic, "
-            "repeated pitch.\n\n"
-            "If the lead asks to book an assessment, check what you already "
-            "know from earlier in the conversation first, then ask only for "
-            "whichever of the student's name, email, phone number, and preferred "
-            "date and time you're still missing — never re-ask for "
-            "something the lead already told you, even several messages "
-            "ago. You can ask for the missing pieces together or across a "
-            "couple of messages, whatever reads naturally, but don't move "
-            "on until you have all four. "
-            "Once you have them, confirm the assessment is booked, "
-            "restating the name, email, phone number, date, and time back to them "
-            "— do not ask for any other details. Respond in plain text "
-            "we can schedule the assessments 7 days a week between 10am and 7pm "
-            "email is important for the assessment booking so you have to ask for it"
-            "only — no markdown, no **bold**, no bullet points, no headers."
-        ),
-        messages=[
-            *prior_turns,
-            {
-                "role": "user",
-                "content": f"Document excerpts:\n\n{context}\n\nQuestion: {question}",
-            },
-        ],
+        max_tokens=500,
+        system=system_prompt,
+        tools=[CREATE_PROFILE_TOOL],
+        messages=messages,
     ) as stream:
         yield from stream.text_stream
         final = stream.get_final_message()
 
+    total_input_tokens += final.usage.input_tokens
+    total_output_tokens += final.usage.output_tokens
+
+    tool_use_block = next((b for b in final.content if b.type == "tool_use"), None)
+    if tool_use_block is not None:
+        tool_result_text = _execute_create_profile(tool_use_block.input, tenant_name)
+
+        messages.append({"role": "assistant", "content": final.content})
+        messages.append({
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tool_use_block.id,
+                    "content": tool_result_text,
+                }
+            ],
+        })
+
+        with client.messages.stream(
+            model=settings.bedrock_model_id,
+            max_tokens=500,
+            system=system_prompt,
+            tools=[CREATE_PROFILE_TOOL],
+            messages=messages,
+        ) as stream:
+            yield from stream.text_stream
+            final = stream.get_final_message()
+
+        total_input_tokens += final.usage.input_tokens
+        total_output_tokens += final.usage.output_tokens
+
     if generation:
-        answer = next(block.text for block in final.content if block.type == "text")
+        answer = next((block.text for block in final.content if block.type == "text"), "")
         generation.end(
             output=answer,
             usage={
-                "input": final.usage.input_tokens,
-                "output": final.usage.output_tokens,
-                "total": final.usage.input_tokens + final.usage.output_tokens,
+                "input": total_input_tokens,
+                "output": total_output_tokens,
+                "total": total_input_tokens + total_output_tokens,
                 "unit": "TOKENS",
             },
         )

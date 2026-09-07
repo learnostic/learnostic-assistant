@@ -175,6 +175,7 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
             for chunk in generate_pdf_answer_stream(
                 request.question,
                 relevant_pages,
+                request.tenant_name,
                 history=history,
                 lead_status=lead_status,
                 trace=trace,

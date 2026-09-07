@@ -31,6 +31,10 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_base_url: str = ""
 
+    # Shared secret for calling Laravel's internal.api.key-protected routes
+    # (e.g. /internal/profiles). Must match mpa-app's MESSAGING_INTERNAL_API_KEY.
+    laravel_internal_api_key: str = ""
+
     class Config:
         env_file = ".env"
 
