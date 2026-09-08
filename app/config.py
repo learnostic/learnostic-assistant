@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     pdf_s3_bucket: str = "learnostic-assistant-documents"
     pdf_s3_key: str = "Directors Training Manual.pdf"
 
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection_name: str = "knowledge_base"
+
     learnostic_readonly_db_username: str
     learnostic_readonly_db_password: str
     learnostic_db_replica_endpoint: str
