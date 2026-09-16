@@ -1,19 +1,25 @@
+import hmac
 import json
 from typing import Literal
 
 import pymysql
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from botocore.exceptions import ClientError
-
+from app.config import settings
 from app.db import run_query
+from app.ingestion import search_knowledge_base
+from app.knowledge_base_pipeline import process_deletion, process_resource
 from app.llm import classify_lead_status, finish_trace, generate_answer, generate_answer_json, generate_pdf_answer_stream, generate_sql, start_trace
-from app.pdf_qa import get_index
 from app.schema_context import render_schema_context
 from app.sql_guardrails import SqlValidationError, validate_and_prepare, validate_tenant_id
 from app.webhooks import report_ai_credit_usage
+
+
+def _verify_internal_api_key(x_internal_api_key: str = Header(default="")) -> None:
+    if not hmac.compare_digest(x_internal_api_key, settings.laravel_internal_api_key):
+        raise HTTPException(status_code=401, detail="Unauthorized")
 
 app = FastAPI(title="Learnostic Assistant")
 
@@ -51,6 +57,11 @@ class PdfAskRequest(BaseModel):
     tenant_id: int
     tenant_name: str
     history: list[HistoryMessage] = []
+    # Set once create_lead has succeeded earlier in this conversation — the
+    # caller must persist it (same responsibility as history) and send it
+    # back on every subsequent request. See ask_pdf() for how a
+    # newly-created id is surfaced back out on the response that creates it.
+    lead_id: int | None = None
 
 
 def _build_table(rows: list[dict]) -> Table | None:
@@ -152,12 +163,11 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
     trace = start_trace(request.question, str(request.tenant_id))
 
     try:
-        index = get_index()
-    except ClientError as exc:
-        finish_trace(trace, sql="", answer=f"[pdf index error] {exc}")
-        raise HTTPException(status_code=503, detail=f"Could not load the reference document: {exc}") from exc
+        relevant_pages = search_knowledge_base(request.tenant_id, request.question)
+    except Exception as exc:
+        finish_trace(trace, sql="", answer=f"[knowledge base search error] {exc}")
+        raise HTTPException(status_code=503, detail=f"Could not search the knowledge base: {exc}") from exc
 
-    relevant_pages = index.retrieve(request.question)
     history = [turn.model_dump() for turn in request.history]
 
     # Classified before the streamed reply starts, since the reply's tone
@@ -166,6 +176,8 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
     # reply that actually behaves differently at each stage of the lead's
     # conversation rather than just a fixed persona.
     lead_status = classify_lead_status(request.question, history=history, trace=trace)
+
+    result_state: dict = {}
 
     def stream_answer():
         # No cost webhook for this endpoint (unlike /ask/text and
@@ -178,6 +190,8 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
                 request.tenant_name,
                 history=history,
                 lead_status=lead_status,
+                lead_id=request.lead_id,
+                result_state=result_state,
                 trace=trace,
             ):
                 chunks.append(chunk)
@@ -185,4 +199,50 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
         finally:
             finish_trace(trace, sql="", answer="".join(chunks))
 
+        # PROVISIONAL: this is a plain text/plain stream, and HTTP headers
+        # are already sent before this generator runs a single line — there
+        # is no way to report a lead_id created *during* generation via a
+        # response header. Emitting it as a trailing sentinel line instead.
+        # Whatever consumes this stream (the WhatsApp/messaging bridge —
+        # not this repo) MUST be updated to detect and strip this line
+        # before showing the reply to the actual lead, or it will leak a
+        # raw "<<<LEAD_ID:n>>>" string into a real conversation. Flagging
+        # this loudly rather than silently shipping a half-integration.
+        if result_state.get("lead_id") is not None:
+            yield f"\n<<<LEAD_ID:{result_state['lead_id']}>>>"
+
     return StreamingResponse(stream_answer(), media_type="text/plain")
+
+
+class IngestRequest(BaseModel):
+    doc_id: str
+    tenant_id: int
+    tenant_name: str
+    type: Literal["pdf", "link"]
+    title: str
+    source_url: str | None = None
+    s3_path: str | None = None
+
+
+@app.post("/knowledge-base/ingest", status_code=202, dependencies=[Depends(_verify_internal_api_key)])
+def ingest_knowledge_base_resource(request: IngestRequest, background_tasks: BackgroundTasks) -> dict[str, str]:
+    # Accept and return immediately — mpa-app's trigger call isn't willing to
+    # wait for the full chunk/embed/store pipeline, and doesn't need to; the
+    # result is reported back asynchronously via update_knowledge_base_status.
+    background_tasks.add_task(
+        process_resource,
+        doc_id=request.doc_id,
+        tenant_id=request.tenant_id,
+        tenant_name=request.tenant_name,
+        resource_type=request.type,
+        title=request.title,
+        source_url=request.source_url,
+        s3_path=request.s3_path,
+    )
+    return {"status": "accepted"}
+
+
+@app.delete("/knowledge-base/{doc_id}", dependencies=[Depends(_verify_internal_api_key)])
+def delete_knowledge_base_resource(doc_id: str) -> dict[str, str]:
+    process_deletion(doc_id)
+    return {"status": "deleted"}
