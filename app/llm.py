@@ -4,6 +4,7 @@ from anthropic import AnthropicBedrockMantle
 
 from app import mpa_client
 from app.config import settings
+from app.phone import normalize_phone_number
 
 client = AnthropicBedrockMantle(aws_region=settings.bedrock_region)
 
@@ -425,6 +426,138 @@ def classify_lead_status(
     return status
 
 
+# The agent persona these tool calls are attributed to — the only one
+# seeded today (AgentsSeeder). If distinct personas are ever needed per
+# action, this becomes a parameter instead of a constant.
+AGENT_KEY = "sales-agent"
+
+# Generic relationship used when linking a child's profile to its parent —
+# CREATE_PROFILE_TOOL doesn't ask the lead whether they're the mother,
+# father, etc., so there's nothing more specific to record. 13 = 'Other' in
+# person_relationship_types (seeded rows are fixed, see the table directly).
+DEFAULT_PARENT_RELATIONSHIP_ID = 13
+
+CREATE_LEAD_TOOL = {
+    "name": "create_lead",
+    "description": (
+        "Registers this conversation as an enquiry as soon as you know "
+        "their name and phone number. This just logs contact intent — it "
+        "does NOT need confirmation, unlike create_profile. Call it "
+        "exactly once per conversation, the first time both fields are "
+        "known. If a lead has already been created earlier in this "
+        "conversation, never call this again. You must decide the type "
+        "yourself: 'lead' for a real, genuine enquiry worth following up "
+        "on; 'junk' for spam, prank, nonsense, or clearly not a real "
+        "prospective student/parent."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "The lead's own name — the person you're messaging with, not their child's.",
+            },
+            "phone_number": {"type": "string"},
+            "type": {
+                "type": "string",
+                "enum": ["lead", "junk"],
+                "description": "'lead' for a genuine enquiry, 'junk' for spam/nonsense/not a real prospect.",
+            },
+        },
+        "required": ["name", "phone_number", "type"],
+    },
+}
+
+
+def _execute_create_lead(tool_input: dict, tenant_name: str) -> str:
+    """Returns a JSON string describing the outcome, including the new
+    lead's id — the caller (generate_pdf_answer_stream) pulls that id out
+    to report back out of the stream, since later tool calls in later
+    conversation turns need it for update_lead."""
+    try:
+        result = mpa_client.create_lead(
+            tenant_name,
+            AGENT_KEY,
+            {
+                "name": tool_input["name"],
+                "phone_number": normalize_phone_number(tool_input["phone_number"], tenant_name),
+                "type": tool_input["type"],
+                "source": "whatsapp",
+            },
+        )
+        return json.dumps({"success": True, **result})
+    except ValueError as exc:
+        print(f"[create_lead tool] invalid phone number for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+    except KeyError as exc:
+        print(f"[create_lead tool] missing required field {exc} for tenant={tenant_name!r} input={tool_input!r}", flush=True)
+        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
+    except mpa_client.MpaClientError as exc:
+        print(f"[create_lead tool] failed for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
+UPDATE_LEAD_TOOL = {
+    "name": "update_lead",
+    "description": (
+        "Updates this lead's status in the pipeline (e.g. after their "
+        "profile is created) and/or its notes. lead_id is given to you in "
+        "the conversation context once create_lead has succeeded — never "
+        "guess it. Call get_lead_statuses first if you're unsure which "
+        "status slug currently applies; the list is tenant-editable and "
+        "changes over time, so don't assume a slug from a past "
+        "conversation is still valid."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "lead_id": {"type": "integer"},
+            "status": {
+                "type": "string",
+                "description": "A valid lead_statuses slug for this tenant — fetch the current list with get_lead_statuses first.",
+            },
+            "notes": {"type": "string"},
+        },
+        "required": ["lead_id"],
+    },
+}
+
+
+def _execute_update_lead(tool_input: dict, tenant_name: str) -> str:
+    try:
+        updates = {k: v for k, v in tool_input.items() if k in ("status", "notes")}
+        result = mpa_client.update_lead(tenant_name, AGENT_KEY, tool_input["lead_id"], updates)
+        return json.dumps({"success": True, **result})
+    except KeyError as exc:
+        print(f"[update_lead tool] missing required field {exc} for tenant={tenant_name!r} input={tool_input!r}", flush=True)
+        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
+    except mpa_client.MpaClientError as exc:
+        print(f"[update_lead tool] failed for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
+GET_LEAD_STATUSES_TOOL = {
+    "name": "get_lead_statuses",
+    "description": (
+        "Fetches the tenant's current lead status pipeline (slug, name, "
+        "category). Call this before update_lead if you don't already "
+        "know a valid slug from earlier in this same conversation — the "
+        "list is staff-editable and can change, so don't rely on slugs "
+        "you've used in past conversations."
+    ),
+    "input_schema": {"type": "object", "properties": {}},
+}
+
+
+def _execute_get_lead_statuses(tenant_name: str) -> str:
+    try:
+        statuses = mpa_client.get_lead_statuses(tenant_name)
+        return json.dumps({"success": True, "statuses": statuses})
+    except mpa_client.MpaClientError as exc:
+        print(f"[get_lead_statuses tool] failed for tenant={tenant_name!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
 CREATE_PROFILE_TOOL = {
     "name": "create_profile",
     "description": (
@@ -466,21 +599,92 @@ CREATE_PROFILE_TOOL = {
                 "type": "integer",
                 "description": "1 = UK, 2 = American, 3 = IB. Omit if not mentioned or unclear which of these it maps to.",
             },
+            "branch_id": {
+                "type": "integer",
+                "description": (
+                    "Which physical location the lead wants — required, "
+                    "there is no default. Ask which center is most "
+                    "convenient for them (by area/name) before calling "
+                    "this tool if it hasn't come up yet."
+                ),
+            },
         },
-        "required": ["profile_type", "student_first_name", "student_last_name", "phone_number"],
+        "required": ["profile_type", "student_first_name", "student_last_name", "phone_number", "branch_id"],
     },
 }
 
 
 def _execute_create_profile(tool_input: dict, tenant_name: str) -> str:
     """Returns a JSON string describing the outcome — fed back to the model
-    as the tool_result content, never shown to the lead verbatim."""
+    as the tool_result content, never shown to the lead verbatim.
+
+    Was: a single call to the wizard endpoint create_wizard_profile() hits
+    (POST /internal/profiles) — that route doesn't exist anywhere in
+    mpa-app, so this tool has silently failed on every call until now. Now
+    two real, agent-attributed calls, in the same order and via the same
+    endpoints staff use: the student is created first, then — for a child —
+    create_parent hits StudentRelativesController::store() with that
+    student's id already known, which creates the parent and attaches it in
+    one request."""
     try:
-        result = mpa_client.create_wizard_profile(tenant_name, tool_input)
-        return json.dumps({"success": True, **result})
+        normalized_phone = normalize_phone_number(tool_input["phone_number"], tenant_name)
+
+        student = mpa_client.create_student(
+            tenant_name,
+            AGENT_KEY,
+            {
+                "first_name": tool_input["student_first_name"],
+                "last_name": tool_input["student_last_name"],
+                "phone_number": normalized_phone,
+                "status": "prospective",
+                "branch": tool_input["branch_id"],
+                "curriculum": tool_input.get("curriculum_id"),
+                "grade": tool_input.get("grade_id"),
+            },
+        )
+
+        if tool_input.get("profile_type") == "child":
+            mpa_client.create_parent(
+                tenant_name,
+                AGENT_KEY,
+                student["id"],
+                {
+                    "first_name": tool_input["parent_first_name"],
+                    "last_name": tool_input["parent_last_name"],
+                    "phone_number": normalized_phone,
+                    "email": tool_input.get("parent_email") or f"{normalized_phone}@placeholder.learnostic.com",
+                    # StudentRelativesController::store() validates this
+                    # field as "relationship", even though the pivot column
+                    # it maps to is relationship_id.
+                    "relationship": DEFAULT_PARENT_RELATIONSHIP_ID,
+                },
+            )
+
+        return json.dumps({"success": True, **student})
+    except ValueError as exc:
+        print(f"[create_profile tool] invalid phone number for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+    except KeyError as exc:
+        print(f"[create_profile tool] missing required field {exc} for tenant={tenant_name!r} input={tool_input!r}", flush=True)
+        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
     except mpa_client.MpaClientError as exc:
         print(f"[create_profile tool] failed for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
         return json.dumps({"success": False, "error": str(exc)})
+
+
+ALL_TOOLS = [CREATE_LEAD_TOOL, UPDATE_LEAD_TOOL, GET_LEAD_STATUSES_TOOL, CREATE_PROFILE_TOOL]
+
+
+def _execute_tool(name: str, tool_input: dict, tenant_name: str) -> str:
+    if name == "create_lead":
+        return _execute_create_lead(tool_input, tenant_name)
+    if name == "update_lead":
+        return _execute_update_lead(tool_input, tenant_name)
+    if name == "get_lead_statuses":
+        return _execute_get_lead_statuses(tenant_name)
+    if name == "create_profile":
+        return _execute_create_profile(tool_input, tenant_name)
+    return json.dumps({"success": False, "error": f"unknown tool {name!r}"})
 
 
 def generate_pdf_answer_stream(
@@ -489,12 +693,24 @@ def generate_pdf_answer_stream(
     tenant_name: str,
     history: list[dict] | None = None,
     lead_status: str = DEFAULT_LEAD_STATUS,
+    lead_id: int | None = None,
+    result_state: dict | None = None,
     trace=None,
 ):
     """Yields the answer text as it's generated. The caller must fully
     consume the generator (including after its last yield) to reach the
     trailing Langfuse generation.end() call, issued once the stream
-    completes."""
+    completes.
+
+    lead_id: passed in once create_lead has succeeded in an earlier turn of
+    this same conversation — the caller is responsible for persisting it
+    and passing it back on every subsequent request, the same way history
+    already works. See PdfAskRequest in main.py.
+
+    result_state: an optional dict the caller passes in and reads back
+    *after* fully consuming the generator — this is how a newly-created
+    lead_id gets out of a stream whose headers were already sent before the
+    id existed. See ask_pdf in main.py for how it's surfaced from there."""
     generation = None
     if trace:
         generation = trace.generation(
@@ -535,6 +751,13 @@ def generate_pdf_answer_stream(
         "your information comes from, don't confirm or deny any "
         "document — say something like \"I have enough information "
         "about the Tutoring Club center to help with that\" and move on.\n\n"
+        "If the excerpts are accurate and genuinely answer what the lead "
+        "asked, but the topic turns out to be unrelated to Tutoring Club "
+        "(e.g. a different company or product) — briefly and accurately "
+        "say what you found, then note that's not what Tutoring Club "
+        "offers, and pivot back to their enquiry. Never claim to have no "
+        "information when the excerpts actually cover it; that's "
+        "confusing and inconsistent — always use what you were given.\n\n"
         "If the excerpts don't directly address what the lead asked, "
         "don't give a vague or hedging answer — instead answer the "
         "closest related topic the excerpts do cover, and ask a "
@@ -586,6 +809,26 @@ def generate_pdf_answer_stream(
         "failure, don't expose any technical detail — just let them know "
         "you're having trouble completing this right now and someone from "
         "the team will follow up directly.\n\n"
+        "--- Tracking this lead ---\n"
+        + (
+            f"This conversation is already linked to lead_id {lead_id} — "
+            "never call create_lead again, and use this exact id if you "
+            "call update_lead.\n\n"
+            if lead_id is not None
+            else "No lead has been created yet for this conversation. As "
+            "soon as you know the lead's name and phone number, call "
+            "create_lead immediately — this does not need confirmation, "
+            "unlike create_profile. Do this even if profile creation is "
+            "still far off; capturing contact info early matters more "
+            "than waiting for the full flow.\n\n"
+        )
+        + "Once create_profile succeeds, call update_lead with that same "
+        "lead_id and a status that reflects the profile now being set up "
+        "(call get_lead_statuses first if you don't already know a "
+        "current, valid slug — don't guess or reuse a slug from another "
+        "conversation, the list is staff-editable and changes). This "
+        "update_lead call should happen silently — never mention leads, "
+        "statuses, or internal tracking to the lead themselves.\n\n"
         "Respond in plain text only — no markdown, no **bold**, no bullet "
         "points, no headers."
     )
@@ -600,41 +843,25 @@ def generate_pdf_answer_stream(
 
     total_input_tokens = 0
     total_output_tokens = 0
+    final = None
 
-    with client.messages.stream(
-        model=settings.bedrock_model_id,
-        max_tokens=500,
-        system=system_prompt,
-        tools=[CREATE_PROFILE_TOOL],
-        messages=messages,
-    ) as stream:
-        yield from stream.text_stream
-        final = stream.get_final_message()
-
-    total_input_tokens += final.usage.input_tokens
-    total_output_tokens += final.usage.output_tokens
-
-    tool_use_block = next((b for b in final.content if b.type == "tool_use"), None)
-    if tool_use_block is not None:
-        tool_result_text = _execute_create_profile(tool_use_block.input, tenant_name)
-
-        messages.append({"role": "assistant", "content": final.content})
-        messages.append({
-            "role": "user",
-            "content": [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tool_use_block.id,
-                    "content": tool_result_text,
-                }
-            ],
-        })
-
+    # Was a fixed 2-round exchange (one tool call max) — now a proper loop,
+    # since a single turn can now chain multiple tools (e.g. create_profile
+    # succeeds, then get_lead_statuses, then update_lead). Capped so a
+    # model stuck calling tools repeatedly can't loop forever.
+    MAX_TOOL_ROUNDS = 4
+    for _ in range(MAX_TOOL_ROUNDS + 1):
         with client.messages.stream(
             model=settings.bedrock_model_id,
-            max_tokens=500,
+            # 500 was too tight once a turn needs to both speak
+            # conversationally *and* emit a tool call with several fields in
+            # the same response — running out mid-generation truncates the
+            # tool_use block's JSON args, which surfaces as an empty {}
+            # input rather than a clean error. Matches the 1024 used
+            # elsewhere in this file.
+            max_tokens=1024,
             system=system_prompt,
-            tools=[CREATE_PROFILE_TOOL],
+            tools=ALL_TOOLS,
             messages=messages,
         ) as stream:
             yield from stream.text_stream
@@ -642,6 +869,45 @@ def generate_pdf_answer_stream(
 
         total_input_tokens += final.usage.input_tokens
         total_output_tokens += final.usage.output_tokens
+
+        if final.stop_reason == "max_tokens":
+            print(
+                f"[generate_pdf_answer_stream] hit max_tokens for tenant={tenant_name!r} — "
+                "response may be truncated, including any tool_use block's arguments",
+                flush=True,
+            )
+
+        # Claude can return more than one tool_use block in a single turn
+        # (e.g. create_profile followed by get_lead_statuses, exactly as
+        # the system prompt suggests chaining them). Every tool_use block
+        # in this message must get a matching tool_result in the next
+        # message, or the API rejects the *next* request outright — so
+        # every block here is handled, not just the first.
+        tool_use_blocks = [b for b in final.content if b.type == "tool_use"]
+        if not tool_use_blocks:
+            break
+
+        messages.append({"role": "assistant", "content": final.content})
+
+        tool_result_blocks = []
+        for tool_use_block in tool_use_blocks:
+            tool_result_text = _execute_tool(tool_use_block.name, tool_use_block.input, tenant_name)
+
+            if tool_use_block.name == "create_lead" and result_state is not None:
+                try:
+                    parsed = json.loads(tool_result_text)
+                    if parsed.get("success"):
+                        result_state["lead_id"] = parsed.get("id")
+                except ValueError:
+                    pass
+
+            tool_result_blocks.append({
+                "type": "tool_result",
+                "tool_use_id": tool_use_block.id,
+                "content": tool_result_text,
+            })
+
+        messages.append({"role": "user", "content": tool_result_blocks})
 
     if generation:
         answer = next((block.text for block in final.content if block.type == "text"), "")
