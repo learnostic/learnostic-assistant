@@ -167,6 +167,19 @@ def create_parent(tenant_name: str, agent_key: str, student_id: int, parent: dic
     return data["data"]
 
 
+def get_branches(tenant_name: str) -> list[dict]:
+    """Fetches published branches with their real operating hours: id, name,
+    first_hour/last_hour (the branch's normal hours), timezone (what those
+    hours are local to), weekly_overrides (a sparse day-name -> {first_hour,
+    last_hour} map, or null for a day that's fully closed — absent days use
+    the normal hours), and closures (upcoming specific-date holiday
+    closures). Service-only: no agent_key, reading this isn't attributed to
+    anyone."""
+    url = f"{_base_url()}/t/{tenant_name}/internal/branches"
+    data = _service_request("GET", url, scopes=["branches:read"])
+    return data["data"]
+
+
 def get_lead_statuses(tenant_name: str) -> list[dict]:
     """Fetches the tenant's current lead status pipeline — slug/name/
     category/sort_order/is_default for each status. This is tenant-editable

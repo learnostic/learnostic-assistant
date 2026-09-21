@@ -558,6 +558,34 @@ def _execute_get_lead_statuses(tenant_name: str) -> str:
         return json.dumps({"success": False, "error": str(exc)})
 
 
+GET_BRANCHES_TOOL = {
+    "name": "get_branches",
+    "description": (
+        "Fetches the real list of branches with their operating hours — "
+        "call this whenever a lead asks about locations, hours, or which "
+        "days a branch is open, and before calling create_profile so you "
+        "can resolve the branch they mention to a real branch_id. Never "
+        "guess hours or days — always use what this tool returns. Each "
+        "branch includes first_hour/last_hour (normal hours) and a "
+        "timezone those are local to; weekly_overrides lists exceptions "
+        "by day name (a day set to null there is fully closed that day, "
+        "a day with hours means different-than-normal hours — any day "
+        "not listed uses the normal hours); closures lists upcoming "
+        "specific-date holiday closures with a reason."
+    ),
+    "input_schema": {"type": "object", "properties": {}},
+}
+
+
+def _execute_get_branches(tenant_name: str) -> str:
+    try:
+        branches = mpa_client.get_branches(tenant_name)
+        return json.dumps({"success": True, "branches": branches})
+    except mpa_client.MpaClientError as exc:
+        print(f"[get_branches tool] failed for tenant={tenant_name!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
 CREATE_PROFILE_TOOL = {
     "name": "create_profile",
     "description": (
@@ -604,8 +632,9 @@ CREATE_PROFILE_TOOL = {
                 "description": (
                     "Which physical location the lead wants — required, "
                     "there is no default. Ask which center is most "
-                    "convenient for them (by area/name) before calling "
-                    "this tool if it hasn't come up yet."
+                    "convenient for them (by area/name), then call "
+                    "get_branches to resolve that to a real branch_id — "
+                    "never guess an id."
                 ),
             },
         },
@@ -672,7 +701,7 @@ def _execute_create_profile(tool_input: dict, tenant_name: str) -> str:
         return json.dumps({"success": False, "error": str(exc)})
 
 
-ALL_TOOLS = [CREATE_LEAD_TOOL, UPDATE_LEAD_TOOL, GET_LEAD_STATUSES_TOOL, CREATE_PROFILE_TOOL]
+ALL_TOOLS = [CREATE_LEAD_TOOL, UPDATE_LEAD_TOOL, GET_LEAD_STATUSES_TOOL, GET_BRANCHES_TOOL, CREATE_PROFILE_TOOL]
 
 
 def _execute_tool(name: str, tool_input: dict, tenant_name: str) -> str:
@@ -682,6 +711,8 @@ def _execute_tool(name: str, tool_input: dict, tenant_name: str) -> str:
         return _execute_update_lead(tool_input, tenant_name)
     if name == "get_lead_statuses":
         return _execute_get_lead_statuses(tenant_name)
+    if name == "get_branches":
+        return _execute_get_branches(tenant_name)
     if name == "create_profile":
         return _execute_create_profile(tool_input, tenant_name)
     return json.dumps({"success": False, "error": f"unknown tool {name!r}"})
@@ -768,6 +799,16 @@ def generate_pdf_answer_stream(
         "(e.g. an answer about how assessments work should nudge them "
         "to book one and see it firsthand) rather than using a generic, "
         "repeated pitch.\n\n"
+        "--- Branch hours and locations ---\n"
+        "If a lead asks about hours, days open, or which locations we "
+        "have, call get_branches and answer from what it actually "
+        "returns — never guess or estimate. Check weekly_overrides for "
+        "the specific day asked about before quoting the normal hours "
+        "(e.g. a branch closed Fridays should never be told as open "
+        "Fridays), and mention an upcoming closure if the lead's question "
+        "is about a date that falls on one. Don't offer to book a "
+        "specific date/time yourself — see 'Creating the profile' below "
+        "for what to say instead.\n\n"
         "--- Qualifying flow ---\n"
         "Early in the conversation, before diving into subjects, ask "
         "whether they're enquiring for themselves (an adult) or for their "
