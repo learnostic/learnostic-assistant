@@ -9,7 +9,6 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.db import run_query
-from app.ingestion import search_knowledge_base
 from app.knowledge_base_pipeline import process_deletion, process_resource
 from app.llm import classify_lead_status, finish_trace, generate_answer, generate_answer_json, generate_pdf_answer_stream, generate_sql, start_trace
 from app.schema_context import render_schema_context
@@ -57,11 +56,13 @@ class PdfAskRequest(BaseModel):
     tenant_id: int
     tenant_name: str
     history: list[HistoryMessage] = []
-    # Set once create_lead has succeeded earlier in this conversation — the
-    # caller must persist it (same responsibility as history) and send it
-    # back on every subsequent request. See ask_pdf() for how a
-    # newly-created id is surfaced back out on the response that creates it.
+    # Set once create_lead / create_profile has succeeded earlier in this
+    # conversation — the caller must persist these (same responsibility as
+    # history) and send them back on every subsequent request. See ask_pdf()
+    # for how a newly-created id is surfaced back out on the response that
+    # creates it.
     lead_id: int | None = None
+    student_id: int | None = None
 
 
 def _build_table(rows: list[dict]) -> Table | None:
@@ -162,12 +163,9 @@ def ask_json(request: AskRequest) -> AskJsonResponse:
 def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
     trace = start_trace(request.question, str(request.tenant_id))
 
-    try:
-        relevant_pages = search_knowledge_base(request.tenant_id, request.question)
-    except Exception as exc:
-        finish_trace(trace, sql="", answer=f"[knowledge base search error] {exc}")
-        raise HTTPException(status_code=503, detail=f"Could not search the knowledge base: {exc}") from exc
-
+    # Knowledge-base search is now a tool the model calls itself when a
+    # message actually needs it (see search_knowledge_base in llm.py) —
+    # no longer fetched upfront for every message regardless of relevance.
     history = [turn.model_dump() for turn in request.history]
 
     # Classified before the streamed reply starts, since the reply's tone
@@ -186,11 +184,12 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
         try:
             for chunk in generate_pdf_answer_stream(
                 request.question,
-                relevant_pages,
                 request.tenant_name,
+                request.tenant_id,
                 history=history,
                 lead_status=lead_status,
                 lead_id=request.lead_id,
+                student_id=request.student_id,
                 result_state=result_state,
                 trace=trace,
             ):
@@ -199,17 +198,17 @@ def ask_pdf(request: PdfAskRequest) -> StreamingResponse:
         finally:
             finish_trace(trace, sql="", answer="".join(chunks))
 
-        # PROVISIONAL: this is a plain text/plain stream, and HTTP headers
-        # are already sent before this generator runs a single line — there
-        # is no way to report a lead_id created *during* generation via a
-        # response header. Emitting it as a trailing sentinel line instead.
-        # Whatever consumes this stream (the WhatsApp/messaging bridge —
-        # not this repo) MUST be updated to detect and strip this line
-        # before showing the reply to the actual lead, or it will leak a
-        # raw "<<<LEAD_ID:n>>>" string into a real conversation. Flagging
-        # this loudly rather than silently shipping a half-integration.
+        # Logged only, never appended to the visible stream — there's no
+        # bridge consuming/stripping an in-band sentinel yet, so a lead_id/
+        # student_id created during this turn is discoverable via logs for
+        # now (docker logs), not shown in the reply itself. When the real
+        # bridge integration exists, it needs its own way to learn these
+        # ids for the next request — revisit then, don't re-add the
+        # sentinel blindly.
         if result_state.get("lead_id") is not None:
-            yield f"\n<<<LEAD_ID:{result_state['lead_id']}>>>"
+            print(f"[ask_pdf] created lead_id={result_state['lead_id']} for tenant={request.tenant_name!r}", flush=True)
+        if result_state.get("student_id") is not None:
+            print(f"[ask_pdf] created student_id={result_state['student_id']} for tenant={request.tenant_name!r}", flush=True)
 
     return StreamingResponse(stream_answer(), media_type="text/plain")
 
