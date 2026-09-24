@@ -1,10 +1,20 @@
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from anthropic import AnthropicBedrockMantle
 
 from app import mpa_client
 from app.config import settings
+from app.ingestion import search_knowledge_base
 from app.phone import normalize_phone_number
+
+# Same per-tenant assumption as TENANT_DEFAULT_REGIONS in phone.py — used
+# only to anchor "today" to a sensible local day, not for precise offsets.
+TENANT_TIMEZONES = {
+    "tutoringclub": "Asia/Dubai",
+}
+DEFAULT_TIMEZONE_FALLBACK = "Asia/Dubai"
 
 client = AnthropicBedrockMantle(aws_region=settings.bedrock_region)
 
@@ -357,12 +367,13 @@ STATUS_GUIDANCE = {
         "say yes. Never call it just because you have enough information."
     ),
     "booked": (
-        "The profile has been created. Close warmly — confirm it's set "
-        "up, tell them the team will follow up to confirm assessment "
-        "timing (don't invent a specific date/time yourself), answer any "
-        "last logistics questions. Stop selling; the ask is done. Shift "
-        "fully to reassurance, the way an advisor relaxes once the "
-        "groundwork is locked in."
+        "The profile has been created. Confirm it's set up, then help "
+        "them pick a real branch and time for the assessment and book it "
+        "— this happens now, not later via a follow-up. Once booked, "
+        "confirm the date/time/branch warmly and answer any last "
+        "logistics questions. Stop selling; the ask is done. Shift fully "
+        "to reassurance, the way an advisor relaxes once the groundwork "
+        "is locked in."
     ),
 }
 
@@ -441,10 +452,10 @@ CREATE_LEAD_TOOL = {
     "name": "create_lead",
     "description": (
         "Registers this conversation as an enquiry as soon as you know "
-        "their name and phone number. This just logs contact intent — it "
-        "does NOT need confirmation, unlike create_profile. Call it "
-        "exactly once per conversation, the first time both fields are "
-        "known. If a lead has already been created earlier in this "
+        "their name, phone number, and branch. This just logs contact "
+        "intent — it does NOT need confirmation, unlike create_profile. "
+        "Call it exactly once per conversation, the first time all three "
+        "are known. If a lead has already been created earlier in this "
         "conversation, never call this again. You must decide the type "
         "yourself: 'lead' for a real, genuine enquiry worth following up "
         "on; 'junk' for spam, prank, nonsense, or clearly not a real "
@@ -463,8 +474,17 @@ CREATE_LEAD_TOOL = {
                 "enum": ["lead", "junk"],
                 "description": "'lead' for a genuine enquiry, 'junk' for spam/nonsense/not a real prospect.",
             },
+            "branch_id": {
+                "type": "integer",
+                "description": (
+                    "Which physical location they're interested in — "
+                    "required, no default. Ask which center is most "
+                    "convenient (by area/name), then call get_branches to "
+                    "resolve that to a real branch_id — never guess an id."
+                ),
+            },
         },
-        "required": ["name", "phone_number", "type"],
+        "required": ["name", "phone_number", "type", "branch_id"],
     },
 }
 
@@ -482,6 +502,7 @@ def _execute_create_lead(tool_input: dict, tenant_name: str) -> str:
                 "name": tool_input["name"],
                 "phone_number": normalize_phone_number(tool_input["phone_number"], tenant_name),
                 "type": tool_input["type"],
+                "branch_id": tool_input["branch_id"],
                 "source": "whatsapp",
             },
         )
@@ -500,39 +521,35 @@ def _execute_create_lead(tool_input: dict, tenant_name: str) -> str:
 UPDATE_LEAD_TOOL = {
     "name": "update_lead",
     "description": (
-        "Updates this lead's status in the pipeline (e.g. after their "
-        "profile is created) and/or its notes. lead_id is given to you in "
-        "the conversation context once create_lead has succeeded — never "
-        "guess it. Call get_lead_statuses first if you're unsure which "
-        "status slug currently applies; the list is tenant-editable and "
-        "changes over time, so don't assume a slug from a past "
-        "conversation is still valid."
+        "Updates this conversation's lead status in the pipeline (e.g. "
+        "after their profile is created) and/or its notes — always the "
+        "current lead, you never specify which one. Call get_lead_statuses "
+        "first if you're unsure which status slug currently applies; the "
+        "list is tenant-editable and changes over time, so don't assume a "
+        "slug from a past conversation is still valid."
     ),
     "input_schema": {
         "type": "object",
         "properties": {
-            "lead_id": {"type": "integer"},
             "status": {
                 "type": "string",
                 "description": "A valid lead_statuses slug for this tenant — fetch the current list with get_lead_statuses first.",
             },
             "notes": {"type": "string"},
         },
-        "required": ["lead_id"],
     },
 }
 
 
-def _execute_update_lead(tool_input: dict, tenant_name: str) -> str:
+def _execute_update_lead(tool_input: dict, tenant_name: str, lead_id: int | None) -> str:
+    if lead_id is None:
+        return json.dumps({"success": False, "error": "no lead exists yet for this conversation"})
     try:
         updates = {k: v for k, v in tool_input.items() if k in ("status", "notes")}
-        result = mpa_client.update_lead(tenant_name, AGENT_KEY, tool_input["lead_id"], updates)
+        result = mpa_client.update_lead(tenant_name, AGENT_KEY, lead_id, updates)
         return json.dumps({"success": True, **result})
-    except KeyError as exc:
-        print(f"[update_lead tool] missing required field {exc} for tenant={tenant_name!r} input={tool_input!r}", flush=True)
-        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
     except mpa_client.MpaClientError as exc:
-        print(f"[update_lead tool] failed for tenant={tenant_name!r} input={tool_input!r}: {exc}", flush=True)
+        print(f"[update_lead tool] failed for tenant={tenant_name!r} lead_id={lead_id} input={tool_input!r}: {exc}", flush=True)
         return json.dumps({"success": False, "error": str(exc)})
 
 
@@ -584,6 +601,46 @@ def _execute_get_branches(tenant_name: str) -> str:
     except mpa_client.MpaClientError as exc:
         print(f"[get_branches tool] failed for tenant={tenant_name!r}: {exc}", flush=True)
         return json.dumps({"success": False, "error": str(exc)})
+
+
+SEARCH_KNOWLEDGE_BASE_TOOL = {
+    "name": "search_knowledge_base",
+    "description": (
+        "Searches our internal reference material for something the lead "
+        "asked — programs, curriculum, policies, how things work, general "
+        "info about the center. Call this when their message is a real "
+        "question that might be answered by that material; don't call it "
+        "for logistics (branch/date/time), confirmations, or small talk — "
+        "those never need a lookup."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "A concise search query capturing what the lead is actually asking about.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+
+def _execute_search_knowledge_base(tool_input: dict, tenant_id: int) -> str:
+    try:
+        excerpts = search_knowledge_base(tenant_id, tool_input["query"])
+        print(f"[search_knowledge_base tool] tenant_id={tenant_id} query={tool_input.get('query')!r} results={len(excerpts)}", flush=True)
+        if not excerpts:
+            return json.dumps({"success": True, "excerpts": [], "note": "No matching material found — don't fabricate an answer."})
+        return json.dumps({"success": True, "excerpts": excerpts})
+    except KeyError as exc:
+        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
+    except Exception as exc:
+        # A KB outage shouldn't kill the whole conversation the way it did
+        # when this was an upfront, request-blocking call — degrade to "the
+        # model just doesn't get results this turn" instead of a hard 503.
+        print(f"[search_knowledge_base tool] failed for tenant_id={tenant_id}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": "knowledge base is temporarily unavailable"})
 
 
 CREATE_PROFILE_TOOL = {
@@ -701,30 +758,103 @@ def _execute_create_profile(tool_input: dict, tenant_name: str) -> str:
         return json.dumps({"success": False, "error": str(exc)})
 
 
-ALL_TOOLS = [CREATE_LEAD_TOOL, UPDATE_LEAD_TOOL, GET_LEAD_STATUSES_TOOL, GET_BRANCHES_TOOL, CREATE_PROFILE_TOOL]
+BOOK_ASSESSMENT_TOOL = {
+    "name": "book_assessment",
+    "description": (
+        "Books the assessment at a real branch and time — always for the "
+        "student already created in this conversation, you never specify "
+        "which one. Call get_branches first to confirm the branch and its "
+        "real hours; mpa-app rejects the booking server-side if the time "
+        "falls outside operating hours, on a closed day, or on a branch "
+        "closure, so don't try to pre-validate that yourself — just relay "
+        "the rejection reason and ask for a different time if it fails."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "branch_id": {
+                "type": "integer",
+                "description": "The real branch id from get_branches — never guess it.",
+            },
+            "start_time": {
+                "type": "string",
+                "description": (
+                    "Format 'Y-m-d H:i:s', local to the branch's own "
+                    "timezone (see get_branches) — not UTC. Fixed "
+                    "60-minute duration; don't ask for or send an end time."
+                ),
+            },
+            "subject_id": {
+                "type": "array",
+                "items": {"type": "integer"},
+                "description": "Optional subject ids, if already known from earlier in the conversation.",
+            },
+        },
+        "required": ["branch_id", "start_time"],
+    },
+}
 
 
-def _execute_tool(name: str, tool_input: dict, tenant_name: str) -> str:
+def _execute_book_assessment(tool_input: dict, tenant_name: str, student_id: int | None) -> str:
+    if student_id is None:
+        return json.dumps({"success": False, "error": "no student profile exists yet for this conversation"})
+    try:
+        booking = {
+            "student_id": student_id,
+            "branch_id": tool_input["branch_id"],
+            "start_time": tool_input["start_time"],
+        }
+        if "subject_id" in tool_input:
+            booking["subject_id"] = tool_input["subject_id"]
+        result = mpa_client.book_assessment(tenant_name, AGENT_KEY, booking)
+        return json.dumps({"success": True, **result})
+    except KeyError as exc:
+        print(f"[book_assessment tool] missing required field {exc} for tenant={tenant_name!r} input={tool_input!r}", flush=True)
+        return json.dumps({"success": False, "error": f"missing required field: {exc}"})
+    except mpa_client.MpaClientError as exc:
+        print(f"[book_assessment tool] failed for tenant={tenant_name!r} student_id={student_id} input={tool_input!r}: {exc}", flush=True)
+        return json.dumps({"success": False, "error": str(exc)})
+
+
+ALL_TOOLS = [
+    CREATE_LEAD_TOOL,
+    UPDATE_LEAD_TOOL,
+    GET_LEAD_STATUSES_TOOL,
+    GET_BRANCHES_TOOL,
+    SEARCH_KNOWLEDGE_BASE_TOOL,
+    CREATE_PROFILE_TOOL,
+    BOOK_ASSESSMENT_TOOL,
+]
+
+
+def _execute_tool(
+    name: str, tool_input: dict, tenant_name: str, tenant_id: int, lead_id: int | None, student_id: int | None
+) -> str:
     if name == "create_lead":
         return _execute_create_lead(tool_input, tenant_name)
     if name == "update_lead":
-        return _execute_update_lead(tool_input, tenant_name)
+        return _execute_update_lead(tool_input, tenant_name, lead_id)
     if name == "get_lead_statuses":
         return _execute_get_lead_statuses(tenant_name)
     if name == "get_branches":
         return _execute_get_branches(tenant_name)
+    if name == "search_knowledge_base":
+        return _execute_search_knowledge_base(tool_input, tenant_id)
     if name == "create_profile":
         return _execute_create_profile(tool_input, tenant_name)
+    if name == "book_assessment":
+        return _execute_book_assessment(tool_input, tenant_name, student_id)
     return json.dumps({"success": False, "error": f"unknown tool {name!r}"})
 
 
 def generate_pdf_answer_stream(
     question: str,
-    context_pages: list[str],
     tenant_name: str,
+    tenant_id: int,
     history: list[dict] | None = None,
     lead_status: str = DEFAULT_LEAD_STATUS,
     lead_id: int | None = None,
+    student_id: int | None = None,
     result_state: dict | None = None,
     trace=None,
 ):
@@ -733,24 +863,23 @@ def generate_pdf_answer_stream(
     trailing Langfuse generation.end() call, issued once the stream
     completes.
 
-    lead_id: passed in once create_lead has succeeded in an earlier turn of
-    this same conversation — the caller is responsible for persisting it
-    and passing it back on every subsequent request, the same way history
-    already works. See PdfAskRequest in main.py.
+    lead_id / student_id: passed in once create_lead / create_profile has
+    succeeded in an earlier turn of this same conversation — the caller is
+    responsible for persisting them and passing them back on every
+    subsequent request, the same way history already works. See
+    PdfAskRequest in main.py.
 
     result_state: an optional dict the caller passes in and reads back
     *after* fully consuming the generator — this is how a newly-created
-    lead_id gets out of a stream whose headers were already sent before the
-    id existed. See ask_pdf in main.py for how it's surfaced from there."""
+    lead_id/student_id gets out of a stream whose headers were already sent
+    before the id existed. See ask_pdf in main.py for how it's surfaced."""
     generation = None
     if trace:
         generation = trace.generation(
             name="generate-pdf-answer",
             model=settings.bedrock_model_id,
-            input={"question": question, "page_count": len(context_pages), "lead_status": lead_status},
+            input={"question": question, "lead_status": lead_status},
         )
-
-    context = "\n\n---\n\n".join(context_pages)
 
     # History is held by the caller (not persisted here) and just replayed as
     # prior turns so a follow-up like "yes, go ahead" still has context.
@@ -759,7 +888,15 @@ def generate_pdf_answer_stream(
         for turn in (history or [])[-MAX_HISTORY_TURNS:]
     ]
 
+    tenant_timezone = TENANT_TIMEZONES.get(tenant_name, DEFAULT_TIMEZONE_FALLBACK)
+    today = datetime.now(ZoneInfo(tenant_timezone))
+
     system_prompt = (
+        f"Today's date is {today.strftime('%A, %Y-%m-%d')}. When the lead "
+        "gives a relative date (\"this Friday\", \"tomorrow\", \"next "
+        "Monday\"), work out the actual date yourself from this and "
+        "confirm it back to them — never ask them to restate it as an "
+        "exact date when you can compute it.\n\n"
         f"Where this lead is in the conversation right now: "
         f"{STATUS_GUIDANCE.get(lead_status, STATUS_GUIDANCE[DEFAULT_LEAD_STATUS])}\n\n"
         "You are speaking directly with a lead (a prospective customer) "
@@ -769,36 +906,42 @@ def generate_pdf_answer_stream(
         "multiple ideas into one sentence with dashes or 'and'. Pick the "
         "single most useful thing to say, not everything you could say. "
         "Answer only what they actually asked; leave out other related "
-        "details the excerpts happen to cover, even if relevant-"
-        "adjacent — they can always ask a follow-up. "
-        "The excerpts below are internal reference "
-        "material describing how our team approaches this topic — they "
-        "exist to inform your understanding, not to be quoted or pasted "
-        "back. Using your understanding of the excerpts, answer the "
-        "lead's question in your own words, the way a knowledgeable staff "
-        "member would explain it in conversation. Never mention the "
-        "excerpts, documents, PDFs, or internal materials, and never "
-        "copy their wording verbatim. If the lead asks directly where "
-        "your information comes from, don't confirm or deny any "
-        "document — say something like \"I have enough information "
-        "about the Tutoring Club center to help with that\" and move on.\n\n"
-        "If the excerpts are accurate and genuinely answer what the lead "
+        "details, even if relevant-adjacent — they can always ask a "
+        "follow-up.\n\n"
+        "When their message is a real question that might be answered by "
+        "our internal reference material (programs, curriculum, policies, "
+        "how things work, general info about the center), call "
+        "search_knowledge_base first — never guess or answer from general "
+        "knowledge. Don't call it for logistics, confirmations, or small "
+        "talk; just respond directly to those.\n\n"
+        "Once you get results back: they're internal reference material "
+        "describing how our team approaches this topic — they exist to "
+        "inform your understanding, not to be quoted or pasted back. "
+        "Using your understanding of them, answer in your own words, the "
+        "way a knowledgeable staff member would explain it in "
+        "conversation. Never mention excerpts, documents, PDFs, or "
+        "internal materials, and never copy their wording verbatim. If "
+        "the lead asks directly where your information comes from, don't "
+        "confirm or deny any document — say something like \"I have "
+        "enough information about the Tutoring Club center to help with "
+        "that\" and move on.\n\n"
+        "If the results are accurate and genuinely answer what the lead "
         "asked, but the topic turns out to be unrelated to Tutoring Club "
         "(e.g. a different company or product) — briefly and accurately "
         "say what you found, then note that's not what Tutoring Club "
         "offers, and pivot back to their enquiry. Never claim to have no "
-        "information when the excerpts actually cover it; that's "
+        "information when the results actually cover it; that's "
         "confusing and inconsistent — always use what you were given.\n\n"
-        "If the excerpts don't directly address what the lead asked, "
-        "don't give a vague or hedging answer — instead answer the "
-        "closest related topic the excerpts do cover, and ask a "
-        "follow-up question to get the detail you need to answer them "
-        "properly. After answering, end with one short sentence that "
-        "naturally invites the lead to book an assessment and visit the "
-        "center — tailor it to the specific topic they asked about "
-        "(e.g. an answer about how assessments work should nudge them "
-        "to book one and see it firsthand) rather than using a generic, "
-        "repeated pitch.\n\n"
+        "If the results don't directly address what the lead asked (or "
+        "the tool returns nothing relevant), don't give a vague or "
+        "hedging answer — instead answer the closest related topic they "
+        "do cover, and ask a follow-up question to get the detail you "
+        "need to answer them properly. After answering, end with one "
+        "short sentence that naturally invites the lead to book an "
+        "assessment and visit the center — tailor it to the specific "
+        "topic they asked about (e.g. an answer about how assessments "
+        "work should nudge them to book one and see it firsthand) rather "
+        "than using a generic, repeated pitch.\n\n"
         "--- Branch hours and locations ---\n"
         "If a lead asks about hours, days open, or which locations we "
         "have, call get_branches and answer from what it actually "
@@ -806,9 +949,9 @@ def generate_pdf_answer_stream(
         "the specific day asked about before quoting the normal hours "
         "(e.g. a branch closed Fridays should never be told as open "
         "Fridays), and mention an upcoming closure if the lead's question "
-        "is about a date that falls on one. Don't offer to book a "
-        "specific date/time yourself — see 'Creating the profile' below "
-        "for what to say instead.\n\n"
+        "is about a date that falls on one. Don't book anything yet at "
+        "this stage — see 'Booking the assessment' below for when that "
+        "happens, after the profile exists.\n\n"
         "--- Qualifying flow ---\n"
         "Early in the conversation, before diving into subjects, ask "
         "whether they're enquiring for themselves (an adult) or for their "
@@ -824,47 +967,73 @@ def generate_pdf_answer_stream(
         "us (draw from the excerpts) — this is what moves them from just "
         "asking questions to being genuinely interested.\n\n"
         "--- Creating the profile ---\n"
-        "When the lead is clearly ready (see the status guidance above), "
-        "say something like \"let's get your profile ready\" and start "
-        "collecting whatever is still missing: the student's first and "
-        "last name, a phone number, and — only if this is for a child — "
-        "the parent's first and last name too (the parent is whoever "
-        "you're talking to). Check the conversation first, never re-ask "
-        "for something already given.\n\n"
-        "Once you have everything needed, summarize it back and "
-        "explicitly ask them to confirm before doing anything — e.g. "
-        "\"shall I go ahead and set this up?\" Only call the "
-        "create_profile tool after they clearly say yes. Never call it "
-        "just because you have enough information — an unconfirmed "
-        "summary is not the same as permission.\n\n"
-        "When you do call create_profile: for grade_id, use the grade "
+        + (
+            "A profile has already been created for this conversation — "
+            "never call create_profile again, no matter what the lead "
+            "says next; book_assessment always applies to it "
+            "automatically, you never specify which student.\n\n"
+            if student_id is not None
+            else
+            "When the lead is clearly ready (see the status guidance above), "
+            "say something like \"let's get your profile ready\" and start "
+            "collecting whatever is still missing: the student's first and "
+            "last name, a phone number, and — only if this is for a child — "
+            "the parent's first and last name too (the parent is whoever "
+            "you're talking to). Check the conversation first, never re-ask "
+            "for something already given.\n\n"
+            "Once you have everything needed, summarize it back and "
+            "explicitly ask them to confirm before doing anything — e.g. "
+            "\"shall I go ahead and set this up?\" Only call the "
+            "create_profile tool after they clearly say yes. Never call it "
+            "just because you have enough information — an unconfirmed "
+            "summary is not the same as permission.\n\n"
+        )
+        + "When you do call create_profile: for grade_id, use the grade "
         "number itself (Grade 5 -> 5, grades run 1-12). For curriculum_id, "
         "use 1 for UK, 2 for American, 3 for IB — omit it if the "
         "curriculum they mentioned doesn't clearly map to one of these. "
         "If you don't have grade or curriculum, omit those fields rather "
         "than guessing — they're optional.\n\n"
         "After the tool result comes back successful, confirm warmly that "
-        "their profile is set up and that the team will follow up to "
-        "confirm assessment timing — never invent a specific date/time "
-        "yourself, that's not decided yet. If the tool result indicates "
-        "failure, don't expose any technical detail — just let them know "
-        "you're having trouble completing this right now and someone from "
-        "the team will follow up directly.\n\n"
+        "their profile is set up, then move straight into booking the "
+        "assessment (see below) — don't wait for them to ask. If the tool "
+        "result indicates failure, don't expose any technical detail — "
+        "just let them know you're having trouble completing this right "
+        "now and someone from the team will follow up directly.\n\n"
+        "--- Booking the assessment ---\n"
+        "Once the profile is created, ask which branch works for them (by "
+        "area/name) if you don't already know, call get_branches to "
+        "confirm the real branch_id and its hours, then offer that range "
+        "and ask for a specific date and time within it. Call "
+        "book_assessment with that branch_id and start_time (format "
+        "'Y-m-d H:i:s', local to the branch's own timezone from "
+        "get_branches — never UTC, and never a time you haven't confirmed "
+        "with the lead). Duration is fixed at 60 minutes; you never send "
+        "an end time.\n\n"
+        "If book_assessment fails (outside hours, branch closed that day, "
+        "or the student already has one then), don't expose the technical "
+        "reason verbatim — explain plainly why that slot doesn't work "
+        "(e.g. \"that's outside our hours that day\") and ask for another "
+        "time. Never retry with a guessed time; wait for the lead to pick "
+        "one. Once it succeeds, confirm the date/time and branch back to "
+        "them warmly — this is real, not something to double-check with "
+        "the team.\n\n"
         "--- Tracking this lead ---\n"
         + (
-            f"This conversation is already linked to lead_id {lead_id} — "
-            "never call create_lead again, and use this exact id if you "
-            "call update_lead.\n\n"
+            "A lead already exists for this conversation — never call "
+            "create_lead again; update_lead always applies to it "
+            "automatically, you never specify which lead.\n\n"
             if lead_id is not None
             else "No lead has been created yet for this conversation. As "
-            "soon as you know the lead's name and phone number, call "
-            "create_lead immediately — this does not need confirmation, "
-            "unlike create_profile. Do this even if profile creation is "
-            "still far off; capturing contact info early matters more "
-            "than waiting for the full flow.\n\n"
+            "soon as you know the lead's name, phone number, and which "
+            "branch they're interested in (ask, then resolve it with "
+            "get_branches), call create_lead immediately — this does not "
+            "need confirmation, unlike create_profile. Do this even if "
+            "profile creation is still far off; capturing contact info "
+            "early matters more than waiting for the full flow.\n\n"
         )
-        + "Once create_profile succeeds, call update_lead with that same "
-        "lead_id and a status that reflects the profile now being set up "
+        + "Once create_profile succeeds, call update_lead with a status "
+        "that reflects the profile now being set up "
         "(call get_lead_statuses first if you don't already know a "
         "current, valid slug — don't guess or reuse a slug from another "
         "conversation, the list is staff-editable and changes). This "
@@ -878,13 +1047,19 @@ def generate_pdf_answer_stream(
         *prior_turns,
         {
             "role": "user",
-            "content": f"Document excerpts:\n\n{context}\n\nQuestion: {question}",
+            "content": question,
         },
     ]
 
     total_input_tokens = 0
     total_output_tokens = 0
     final = None
+    # Mutable local copies — updated below if create_lead/create_profile
+    # succeed mid-loop, so a same-call chain (e.g. create_profile -> ... ->
+    # book_assessment) is covered too, not just the case where the id
+    # arrived from an earlier request.
+    current_lead_id = lead_id
+    current_student_id = student_id
 
     # Was a fixed 2-round exchange (one tool call max) — now a proper loop,
     # since a single turn can now chain multiple tools (e.g. create_profile
@@ -932,13 +1107,27 @@ def generate_pdf_answer_stream(
 
         tool_result_blocks = []
         for tool_use_block in tool_use_blocks:
-            tool_result_text = _execute_tool(tool_use_block.name, tool_use_block.input, tenant_name)
+            tool_result_text = _execute_tool(
+                tool_use_block.name, tool_use_block.input, tenant_name, tenant_id, current_lead_id, current_student_id
+            )
 
-            if tool_use_block.name == "create_lead" and result_state is not None:
+            if tool_use_block.name == "create_lead":
                 try:
                     parsed = json.loads(tool_result_text)
                     if parsed.get("success"):
-                        result_state["lead_id"] = parsed.get("id")
+                        current_lead_id = parsed.get("id")
+                        if result_state is not None:
+                            result_state["lead_id"] = current_lead_id
+                except ValueError:
+                    pass
+
+            if tool_use_block.name == "create_profile":
+                try:
+                    parsed = json.loads(tool_result_text)
+                    if parsed.get("success"):
+                        current_student_id = parsed.get("id")
+                        if result_state is not None:
+                            result_state["student_id"] = current_student_id
                 except ValueError:
                     pass
 
