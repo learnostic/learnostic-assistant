@@ -86,6 +86,13 @@ def update_knowledge_base_status(
         print(f"[knowledge-base status] failed to report status for {doc_id}: {exc}", flush=True)
 
 
+def _internal_url(tenant_name: str, path: str) -> str:
+    """Builds a URL under mpa-app's service.jwt-protected routes/internal.php
+    scheme (/internal/v1/t/{tenant}/...) — centralized so this scheme only
+    needs updating in one place if it ever changes again."""
+    return f"{_base_url()}/internal/v1/t/{tenant_name}{path}"
+
+
 def _service_request(
     method: str,
     url: str,
@@ -126,7 +133,7 @@ def _service_request(
 def create_lead(tenant_name: str, agent_key: str, lead: dict) -> dict:
     """Creates a lead, attributed to agent_key (an Agent.key, e.g.
     'sales-agent'). lead: {"name", "phone_number", "source"?, "notes"?}."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/leads"
+    url = _internal_url(tenant_name, "/leads")
     data = _service_request(
         "POST", url, scopes=["leads:write"], agent_key=agent_key, json_body=lead
     )
@@ -135,7 +142,7 @@ def create_lead(tenant_name: str, agent_key: str, lead: dict) -> dict:
 
 def update_lead(tenant_name: str, agent_key: str, lead_id: int, updates: dict) -> dict:
     """Updates a lead's status and/or notes. updates: {"status"?, "notes"?}."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/leads/{lead_id}"
+    url = _internal_url(tenant_name, f"/leads/{lead_id}")
     data = _service_request(
         "PATCH", url, scopes=["leads:write"], agent_key=agent_key, json_body=updates
     )
@@ -146,9 +153,26 @@ def create_student(tenant_name: str, agent_key: str, student: dict) -> dict:
     """Creates a student account. student needs the same fields as
     StudentsController::store() — first_name, last_name, status, branch,
     plus the optional phone_number/email/curriculum/grade/school."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/students"
+    url = _internal_url(tenant_name, "/students")
     data = _service_request(
         "POST", url, scopes=["students:write"], agent_key=agent_key, json_body=student
+    )
+    return data["data"]
+
+
+def book_assessment(tenant_name: str, agent_key: str, booking: dict) -> dict:
+    """Books an AssessmentEvent, attributed to agent_key. booking: {
+    "student_id", "branch_id", "start_time" (format "Y-m-d H:i:s", the
+    branch's own local time), "time_zone"? (defaults to the branch's own
+    configured zone if omitted), "subject_id"? (list of subject ids)}. Fixed
+    60-minute duration — end_time is computed server-side, not sent. Raises
+    MpaClientError (with mpa-app's rejection reason in the message, e.g.
+    outside operating hours, branch closed, or the student already has an
+    assessment then) if the slot isn't actually bookable — mpa-app is the
+    source of truth for hours/closures, not this client."""
+    url = _internal_url(tenant_name, "/assessment-events")
+    data = _service_request(
+        "POST", url, scopes=["assessments:write"], agent_key=agent_key, json_body=booking
     )
     return data["data"]
 
@@ -160,7 +184,7 @@ def create_parent(tenant_name: str, agent_key: str, student_id: int, parent: dic
     "email", "phone_number", "relationship"?} — relationship is a
     person_relationship_types id (Father/Mother/Other/etc.), not
     "relationship_id" despite the pivot column being named that."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/students/{student_id}/relatives"
+    url = _internal_url(tenant_name, f"/students/{student_id}/relatives")
     data = _service_request(
         "POST", url, scopes=["parents:write"], agent_key=agent_key, json_body=parent
     )
@@ -175,7 +199,7 @@ def get_branches(tenant_name: str) -> list[dict]:
     the normal hours), and closures (upcoming specific-date holiday
     closures). Service-only: no agent_key, reading this isn't attributed to
     anyone."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/branches"
+    url = _internal_url(tenant_name, "/branches")
     data = _service_request("GET", url, scopes=["branches:read"])
     return data["data"]
 
@@ -187,6 +211,6 @@ def get_lead_statuses(tenant_name: str) -> list[dict]:
     hardcode slugs — a slug valid yesterday may have been renamed or removed.
     Service-only: no agent_key, since reading this isn't attributed to
     anyone."""
-    url = f"{_base_url()}/t/{tenant_name}/internal/lead-statuses"
+    url = _internal_url(tenant_name, "/lead-statuses")
     data = _service_request("GET", url, scopes=["leads:read"])
     return data["data"]
