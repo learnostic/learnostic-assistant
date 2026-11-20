@@ -31,6 +31,31 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_base_url: str = ""
 
+    # Where mpa-app stores uploaded knowledge base PDFs (same bucket as MPA_CUSTOMER_BUCKET in mpa-app).
+    mpa_customer_bucket: str = ""
+
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_collection_name: str = "knowledge_base"
+
+    # Shared x-internal-api-key secret, both directions; must equal mpa-app's MESSAGING_INTERNAL_API_KEY.
+    laravel_internal_api_key: str = ""
+    # Overrides the per-APP_ENV default in mpa_client._base_url() when set.
+    laravel_internal_base_url: str = ""
+
+    # Service JWT for mpa-app's /internal/v1 routes; must match mpa-app's SERVICE_AUTH_* settings.
+    service_auth_client_id: str = "learnostic-assistant"
+    service_auth_jwt_secret: str = ""
+    service_auth_jwt_audience: str = "mpa-internal-api"
+
+    # Agent engine.
+    agent_config_cache_seconds: int = 60
+    agent_max_history_messages: int = 50
+    agent_max_tool_rounds: int = 8
+    agent_max_tokens: int = 4096
+    # Hard limit per run (engine 45 s < Laravel proxy 60 s < frontend 75 s); the last few seconds are kept for the hand-over flag.
+    agent_run_deadline_seconds: float = 45.0
+    agent_handover_reserve_seconds: float = 5.0
+
     class Config:
         env_file = ".env"
 
