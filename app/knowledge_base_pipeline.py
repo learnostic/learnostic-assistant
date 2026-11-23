@@ -27,12 +27,7 @@ def process_resource(
     source_url: str | None,
     s3_path: str | None,
 ) -> None:
-    """Runs the full chunk -> embed -> store pipeline for one uploaded PDF
-    or link, then reports the result back to mpa-app. Runs as a FastAPI
-    background task — the /knowledge-base/ingest route has already
-    responded to Laravel by the time this executes, so any failure here is
-    only ever surfaced through the status callback, never an HTTP response.
-    """
+    """Background task: ingests one PDF or link, then reports ready/failed to mpa-app (the only way a failure surfaces)."""
     try:
         if resource_type == "pdf":
             pages = _fetch_pdf_pages(s3_path)

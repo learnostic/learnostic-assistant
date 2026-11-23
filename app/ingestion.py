@@ -11,12 +11,12 @@ from app.qdrant_client import ensure_collection, get_qdrant_client
 def ingest_document(tenant_id: int, doc_id: str, title: str, pages: list[str]) -> int:
     """Chunk, embed and store one document; existing chunks for doc_id are replaced. Returns chunks written."""
     ensure_collection()
-    delete_document(doc_id)
 
     chunks = chunk_document(pages, title=title)
     if not chunks:
         return 0
 
+    # Embed before deleting, so a failed embedding keeps the document's old chunks searchable.
     points = [
         PointStruct(
             id=str(uuid.uuid4()),
@@ -25,6 +25,7 @@ def ingest_document(tenant_id: int, doc_id: str, title: str, pages: list[str]) -
         )
         for index, chunk in enumerate(chunks)
     ]
+    delete_document(doc_id)
     get_qdrant_client().upsert(collection_name=settings.qdrant_collection_name, points=points)
     print(f"[knowledge-base ingest] doc_id={doc_id!r} tenant_id={tenant_id} stored {len(points)} chunk(s)", flush=True)
 

@@ -1,8 +1,6 @@
 import re
 
-# Titan v2 handles ~8k tokens, but a *retrieval* chunk should be small and
-# focused — a few hundred tokens — so the LLM gets a tight, relevant snippet
-# instead of a whole page. ~2000 chars ≈ ~500 tokens.
+# ~2000 chars ≈ 500 tokens: small, focused retrieval snippets rather than whole pages.
 DEFAULT_TARGET_CHARS = 2000
 DEFAULT_OVERLAP_CHARS = 300
 
@@ -10,9 +8,7 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
 def _split_sentences(text: str) -> list[str]:
-    # pypdf's line breaks land mid-sentence wherever the PDF wrapped a line,
-    # not at paragraph boundaries — collapsing whitespace first and splitting
-    # on sentence punctuation is a more reliable chunk boundary than "\n\n".
+    # PDF line breaks land mid-sentence, so split on sentence punctuation instead.
     normalized = re.sub(r"\s+", " ", text).strip()
     if not normalized:
         return []
@@ -24,13 +20,7 @@ def chunk_text(
     target_chars: int = DEFAULT_TARGET_CHARS,
     overlap_chars: int = DEFAULT_OVERLAP_CHARS,
 ) -> list[str]:
-    """Split text into overlapping, sentence-aligned chunks.
-
-    Packs whole sentences into each chunk up to target_chars, then carries
-    the tail sentences of the chunk just closed into the start of the next
-    one (up to overlap_chars) so a chunk boundary never severs the context
-    a retrieved chunk needs to make sense on its own.
-    """
+    """Sentence-aligned chunks; each starts with the previous chunk's last sentences (up to overlap_chars)."""
     sentences = _split_sentences(text)
     if not sentences:
         return []
@@ -69,13 +59,6 @@ def chunk_document(
     target_chars: int = DEFAULT_TARGET_CHARS,
     overlap_chars: int = DEFAULT_OVERLAP_CHARS,
 ) -> list[str]:
-    """Chunk a whole document's extracted pages, prefixed with its title.
-
-    Pages are joined before chunking (rather than chunked per-page) so a
-    chunk can't get clipped right where a PDF happened to break a page —
-    citations only need to point back to the document, not a page number.
-    The title prefix gives every chunk's embedding standalone context, since
-    a chunk is retrieved and read without the rest of the document around it.
-    """
+    """Chunks the whole document (pages joined) and prefixes each chunk with the title for standalone context."""
     full_text = "\n\n".join(page for page in pages if page.strip())
     return [f"{title}\n\n{chunk}" for chunk in chunk_text(full_text, target_chars, overlap_chars)]
