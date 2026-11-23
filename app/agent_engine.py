@@ -5,8 +5,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import datetime, timezone
 from typing import Any, Callable, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anthropic
 
@@ -158,6 +159,7 @@ ENGINE_RULES = """# How your tools work
 - You can only see and change this contact's own records. If the CRM says a record doesn't belong to them, apologise and offer to have the team help.
 - Pipelines, stages and types are referenced by the slugs and ids in the routing context. Only use those.
 - Use tools before you reply when the reply depends on CRM data or the knowledge base.
+- local_time in the context is now at this WhatsApp number's branch; work out "today" and "tomorrow" from it. Dates and times you give tools are the branch's local time.
 - Reply in the contact's language, briefly, as a WhatsApp message (no markdown headings or tables).
 - Always end with a message to the contact, even right after an action (for example, confirm what you did)."""
 
@@ -217,7 +219,18 @@ def available_tools(config: dict) -> list[ToolSpec]:
     return tools
 
 
-def build_system(config: dict, lookup: dict | None, run: AgentRunInput) -> list[dict]:
+def local_now(config: dict, branch_id: int | None, now: datetime | None = None) -> tuple[datetime, str]:
+    """Now in the WhatsApp number's branch zone, else the academy's, else UTC."""
+    zones = config.get("branch_timezones") or {}
+    zone = (zones.get(str(branch_id)) if isinstance(zones, dict) and branch_id else None) or config.get("timezone") or "UTC"
+    try:
+        tz = ZoneInfo(zone)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone, tz = "UTC", ZoneInfo("UTC")
+    return (now or datetime.now(timezone.utc)).astimezone(tz), zone
+
+
+def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: datetime | None = None) -> list[dict]:
     agent = config.get("agent") or {}
     stable = "\n\n".join(
         part for part in [
@@ -229,9 +242,11 @@ def build_system(config: dict, lookup: dict | None, run: AgentRunInput) -> list[
 
     routing = config.get("routing") or {}
     fallback = config.get("fallback_pipeline")
+    local, zone = local_now(config, run.branch_id, now)
     context = {
         "agent_name": agent.get("name"),
-        "today": date.today().isoformat(),
+        "local_time": local.strftime("%A %Y-%m-%d %H:%M"),
+        "timezone": zone,
         "default_pipeline": fallback,
         "pipelines": routing.get("pipelines", []),
         "whatsapp_number_branch_id": run.branch_id,

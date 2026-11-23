@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import anthropic
@@ -696,3 +697,23 @@ def test_a_retried_run_reuses_the_same_idempotency_keys():
     assert first == retry
     assert first[:3] == ["wamid.7:create_item:leads:1", "wamid.7:add_comment:5:1", "wamid.7:add_comment:5:2"]
     assert first[-1] == "wamid.7:contact_events"
+
+
+NOW_UTC = datetime(2026, 11, 23, 21, 30, tzinfo=timezone.utc)
+ZONES = {**CONFIG, "timezone": "Asia/Dubai", "branch_timezones": {"2": "Europe/London"}}
+
+
+def test_local_time_uses_the_numbers_branch_then_the_academy_zone():
+    assert agent_engine.local_now(ZONES, 2, NOW_UTC)[1] == "Europe/London"
+    local, zone = agent_engine.local_now(ZONES, 9, NOW_UTC)
+    assert (zone, local.strftime("%A %Y-%m-%d %H:%M")) == ("Asia/Dubai", "Tuesday 2026-11-24 01:30")
+    assert agent_engine.local_now(CONFIG, None, NOW_UTC)[1] == "UTC"
+    assert agent_engine.local_now({**CONFIG, "timezone": "(GMT+04:00) Abu Dhabi"}, None, NOW_UTC)[1] == "UTC"
+
+
+def test_prompt_gives_the_local_date_time_and_weekday():
+    run_input = AgentRunInput(tenant_domain="t", tenant_id=1, agent_key="k", messages=[], branch_id=9)
+
+    dynamic = agent_engine.build_system(ZONES, None, run_input, now=NOW_UTC)[1]["text"]
+
+    assert '"local_time": "Tuesday 2026-11-24 01:30"' in dynamic and '"timezone": "Asia/Dubai"' in dynamic
