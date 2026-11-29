@@ -1,4 +1,4 @@
-from qdrant_client import QdrantClient
+from qdrant_client import AsyncQdrantClient, QdrantClient
 from qdrant_client.http.models import Distance, KeywordIndexParams, KeywordIndexType, VectorParams
 
 from app.config import settings
@@ -7,10 +7,16 @@ from app.config import settings
 TITAN_EMBED_DIMENSIONS = 1024
 
 _client = QdrantClient(url=settings.qdrant_url)
+# Ingestion stays sync (a background task); the agent's search is async.
+_async_client = AsyncQdrantClient(url=settings.qdrant_url)
 
 
 def get_qdrant_client() -> QdrantClient:
     return _client
+
+
+def get_async_qdrant_client() -> AsyncQdrantClient:
+    return _async_client
 
 
 def ensure_collection() -> None:

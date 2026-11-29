@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 
 from qdrant_client.http.models import FieldCondition, Filter, MatchAny, MatchValue, PointStruct
@@ -5,7 +6,7 @@ from qdrant_client.http.models import FieldCondition, Filter, MatchAny, MatchVal
 from app.chunker import chunk_document
 from app.config import settings
 from app.embeddings import embed_text
-from app.qdrant_client import ensure_collection, get_qdrant_client
+from app.qdrant_client import ensure_collection, get_async_qdrant_client, get_qdrant_client
 
 
 def ingest_document(tenant_id: int, doc_id: str, title: str, pages: list[str]) -> int:
@@ -42,18 +43,20 @@ def delete_document(doc_id: str) -> None:
     )
 
 
-def search_knowledge_base(tenant_id: int, question: str, doc_ids: list[str], k: int = 5) -> list[str]:
+async def search_knowledge_base(tenant_id: int, question: str, doc_ids: list[str], k: int = 5) -> list[str]:
     """Top-k chunks for question, limited to this tenant AND the agent's linked documents. No docs, no results."""
     if not doc_ids:
         return []
 
-    client = get_qdrant_client()
-    if not client.collection_exists(settings.qdrant_collection_name):
+    client = get_async_qdrant_client()
+    if not await client.collection_exists(settings.qdrant_collection_name):
         return []
 
-    results = client.query_points(
+    # boto3 has no async API, so the embedding runs in a worker thread instead of blocking the event loop.
+    vector = await asyncio.to_thread(embed_text, question)
+    results = await client.query_points(
         collection_name=settings.qdrant_collection_name,
-        query=embed_text(question),
+        query=vector,
         query_filter=knowledge_base_filter(tenant_id, doc_ids),
         limit=k,
     )

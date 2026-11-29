@@ -6,7 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anthropic
@@ -167,7 +167,7 @@ _config_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _config_lock = threading.Lock()
 
 
-def load_agent_config(api: AgentApi) -> dict:
+async def load_agent_config(api: AgentApi) -> dict:
     key = (api.tenant_domain, api.agent_key)
     now = time.monotonic()
     with _config_lock:
@@ -175,7 +175,7 @@ def load_agent_config(api: AgentApi) -> dict:
         if cached and now - cached[0] < settings.agent_config_cache_seconds:
             return cached[1]
 
-    result = api.read("/agent/config", "leads:read")
+    result = await api.read("/agent/config", "leads:read")
     if not result.ok:
         raise EngineError(f"Couldn't load the agent's configuration: {result.message}")
 
@@ -279,7 +279,7 @@ def trim_history(messages: list[dict]) -> list[dict]:
 
 
 class _ToolRunner:
-    def __init__(self, api: AgentApi, config: dict, run: AgentRunInput, kb_search: Callable[..., list[str]]):
+    def __init__(self, api: AgentApi, config: dict, run: AgentRunInput, kb_search: Callable[..., Awaitable[list[str]]]):
         self.api = api
         self.config = config
         self.run = run
@@ -293,20 +293,20 @@ class _ToolRunner:
         # An item this run is about (from the lookup, a tool call, or a create); flagged if the run has to hand over.
         self.known_item_id: int | None = None
 
-    def execute(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
+    async def execute(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
         try:
             if spec.name == "search_knowledge_base":
-                content, is_error = self._search(args)
+                content, is_error = await self._search(args)
             else:
-                content, is_error = self._call_laravel(spec, args)
+                content, is_error = await self._call_laravel(spec, args)
         except MpaClientError as exc:
             content, is_error = json.dumps({"error": str(exc)}), True
 
         return content[:_TOOL_RESULT_MAX_CHARS], is_error
 
-    def _search(self, args: dict) -> tuple[str, bool]:
+    async def _search(self, args: dict) -> tuple[str, bool]:
         query = str(args.get("query", "")).strip()
-        chunks = self.kb_search(self.run.tenant_id, query, self.config.get("knowledge_base_doc_ids") or [])
+        chunks = await self.kb_search(self.run.tenant_id, query, self.config.get("knowledge_base_doc_ids") or [])
         self._step("read", "search_knowledge_base", "search knowledge base", "knowledge_base", query, simulated=False)
         if not chunks:
             return json.dumps({"results": [], "note": "Nothing relevant in the knowledge base."}), False
@@ -321,7 +321,7 @@ class _ToolRunner:
         self.write_targets[base] = self.write_targets.get(base, 0) + 1
         return f"{base}:{self.write_targets[base]}"
 
-    def _call_laravel(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
+    async def _call_laravel(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
         item_id = args.get("item_id")
         if spec.name == "look_up_contact" and not self.run.contact_phone:
             return json.dumps({"error": "No phone number is known for this conversation, so there's nothing to look up."}), True
@@ -331,13 +331,13 @@ class _ToolRunner:
         method, path, payload = self._route(spec, args)
 
         if spec.kind == "read":
-            result = self.api.read(path, spec.scope, params=payload or None)
+            result = await self.api.read(path, spec.scope, params=payload or None)
             self._step("read", spec.tool_key, spec.label, spec.used_node, self._detail(spec, args, result), simulated=False)
             self._remember_item(item_id, result)
             return self._result_content(result), not result.ok
 
         self.write_count += 1
-        result = self.api.write(
+        result = await self.api.write(
             method, path, spec.scope, payload,
             idempotency_key=self.idempotency_key(spec, args),
             dry_run=self.run.test_mode,
@@ -553,7 +553,7 @@ _HANDOVER_LABELS = {
 }
 
 
-def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, cause: str) -> AgentRunResult:
+async def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, cause: str) -> AgentRunResult:
     """Stops the run with the safe reply and flags agent_failed on the known item, else the contact."""
     spec = TOOLS_BY_NAME["flag_attention_needed"]
     args = {"reason_code": "agent_failed", "reason": _HANDOVER_REASONS[cause]}
@@ -562,10 +562,10 @@ def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, cause: str
     api.deadline = deadline
 
     if item_id is not None:
-        flagged = not runner.execute(spec, {"item_id": item_id, **args})[1]
+        flagged = not (await runner.execute(spec, {"item_id": item_id, **args}))[1]
     # A refused item flag (deleted item, CRM error) falls back to the contact, so the hand-over is never lost.
     if not flagged and runner.run.contact_phone:
-        flagged = not runner.execute(spec, args)[1]
+        flagged = not (await runner.execute(spec, args))[1]
 
     runner._step("read", cause, _HANDOVER_LABELS[cause], "tools", None, simulated=False)
     can_flag = item_id is not None or bool(runner.run.contact_phone)
@@ -574,12 +574,12 @@ def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, cause: str
     )
 
 
-def run_agent(
+async def run_agent(
     run: AgentRunInput,
     *,
     api: AgentApi | None = None,
     llm: Any = None,
-    kb_search: Callable[..., list[str]] | None = None,
+    kb_search: Callable[..., Awaitable[list[str]]] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> AgentRunResult:
     started = clock()
@@ -591,12 +591,12 @@ def run_agent(
     api.contact_phone = run.contact_phone
     api.deadline = work_deadline
     if llm is None:
-        from app.llm import client as llm
+        from app.llm import async_client as llm
     if kb_search is None:
         from app.ingestion import search_knowledge_base as kb_search
 
     try:
-        config = load_agent_config(api)
+        config = await load_agent_config(api)
     except MpaClientError as exc:
         raise EngineError(f"Couldn't reach the CRM: {exc}") from exc
 
@@ -606,7 +606,7 @@ def run_agent(
     lookup = None
     if run.contact_phone:
         try:
-            result = api.read("/contacts/lookup", "leads:read")
+            result = await api.read("/contacts/lookup", "leads:read")
             lookup = result.body.get("data") if result.ok else {"error": result.message}
         except MpaClientError as exc:
             lookup = {"error": str(exc)}
@@ -620,18 +620,18 @@ def run_agent(
     tools = available_tools(config)
     system = build_system(config, lookup, run)
 
-    return _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
+    return await _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
 
 
-def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:
+async def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:
     asked_for_reply = False
     for _ in range(settings.agent_max_tool_rounds):
         remaining = work_deadline - clock()
         if remaining < _MIN_MODEL_CALL_SECONDS:
-            return _hand_over(runner, api, deadline, "deadline")
+            return await _hand_over(runner, api, deadline, "deadline")
 
         try:
-            response = llm.messages.create(
+            response = await llm.messages.create(
                 model=settings.bedrock_model_id,
                 max_tokens=settings.agent_max_tokens,
                 system=system,
@@ -641,12 +641,12 @@ def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline,
                 timeout=remaining,
             )
         except anthropic.APITimeoutError:
-            return _hand_over(runner, api, deadline, "deadline")
+            return await _hand_over(runner, api, deadline, "deadline")
         except (anthropic.APIStatusError, anthropic.APIConnectionError):
-            return _hand_over(runner, api, deadline, "model_error")
+            return await _hand_over(runner, api, deadline, "model_error")
 
         if response.stop_reason == "refusal":
-            return _hand_over(runner, api, deadline, "refusal")
+            return await _hand_over(runner, api, deadline, "refusal")
 
         tool_uses = [block for block in response.content if block.type == "tool_use"]
         if response.stop_reason != "tool_use" or not tool_uses:
@@ -657,7 +657,7 @@ def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline,
             if response.stop_reason == "max_tokens":
                 print(f"[agent] reply cut off at max_tokens={settings.agent_max_tokens}", flush=True)
             if asked_for_reply:
-                return _hand_over(runner, api, deadline, "no_reply")
+                return await _hand_over(runner, api, deadline, "no_reply")
             asked_for_reply = True
             _ask_for_reply(messages)
             continue
@@ -669,16 +669,16 @@ def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline,
             if spec is None or spec not in tools:
                 content, is_error = json.dumps({"error": f"Tool {block.name!r} is not available."}), True
             else:
-                content, is_error = runner.execute(spec, dict(block.input or {}))
+                content, is_error = await runner.execute(spec, dict(block.input or {}))
             results.append({"type": "tool_result", "tool_use_id": block.id, "content": content, "is_error": is_error})
         messages.append({"role": "user", "content": results})
 
         # A tool call that ran into the limit means there's no time left for another model turn.
         if clock() >= work_deadline:
-            return _hand_over(runner, api, deadline, "deadline")
+            return await _hand_over(runner, api, deadline, "deadline")
 
     # Out of rounds: hand over rather than reply with a half-finished answer.
-    return _hand_over(runner, api, deadline, "max_rounds")
+    return await _hand_over(runner, api, deadline, "max_rounds")
 
 
 _REPLY_NUDGE = "Now write your reply to the contact."

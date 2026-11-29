@@ -1,5 +1,6 @@
 import hmac
 import json
+from contextlib import asynccontextmanager
 from typing import Literal
 
 import pymysql
@@ -13,13 +14,21 @@ from app.agent_engine import AgentRunInput, EngineError, run_agent
 from app.config import settings
 from app.db import run_query
 from app.knowledge_base_pipeline import process_deletion, process_resource
+from app.mpa_client import close_shared_http
 from app.llm import classify_lead_status, finish_trace, generate_answer, generate_answer_json, generate_pdf_answer_stream, generate_sql, start_trace
 from app.pdf_qa import get_index
 from app.schema_context import render_schema_context
 from app.sql_guardrails import SqlValidationError, validate_and_prepare, validate_tenant_id
 from app.webhooks import report_ai_credit_usage
 
-app = FastAPI(title="Learnostic Assistant")
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    # Closes the agent runs' shared connection pool to mpa-app.
+    await close_shared_http()
+
+
+app = FastAPI(title="Learnostic Assistant", lifespan=lifespan)
 
 
 # Laravel -> assistant calls (knowledge base, agent engine) share mpa-app's x-internal-api-key secret.
@@ -253,9 +262,9 @@ class AgentRunResponse(BaseModel):
     handover_failed: bool = False
 
 
-def _run(request: AgentRunRequest, test_mode: bool) -> AgentRunResponse:
+async def _run(request: AgentRunRequest, test_mode: bool) -> AgentRunResponse:
     try:
-        result = run_agent(
+        result = await run_agent(
             AgentRunInput(
                 tenant_domain=request.tenant_domain,
                 tenant_id=request.tenant_id,
@@ -275,12 +284,12 @@ def _run(request: AgentRunRequest, test_mode: bool) -> AgentRunResponse:
 
 
 @app.post("/agent/test", response_model=AgentRunResponse, dependencies=[Depends(_verify_internal_api_key)])
-def agent_test(request: AgentRunRequest) -> AgentRunResponse:
+async def agent_test(request: AgentRunRequest) -> AgentRunResponse:
     # Always a dry run: writes are simulated by Laravel and nothing is sent to WhatsApp.
-    return _run(request, test_mode=True)
+    return await _run(request, test_mode=True)
 
 
 @app.post("/agent/run", response_model=AgentRunResponse, dependencies=[Depends(_verify_internal_api_key)])
-def agent_run(request: AgentRunRequest) -> AgentRunResponse:
+async def agent_run(request: AgentRunRequest) -> AgentRunResponse:
     # Not wired to WhatsApp yet; the session layer will call this.
-    return _run(request, test_mode=request.test_mode)
+    return await _run(request, test_mode=request.test_mode)

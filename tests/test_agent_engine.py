@@ -1,3 +1,5 @@
+import asyncio
+import time
 import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -33,7 +35,7 @@ class FakeApi:
         self.lookup = lookup or {"found": False, "students": [], "parents": [], "items": []}
         self.calls = []
 
-    def read(self, path, scope, params=None):
+    async def read(self, path, scope, params=None):
         self.calls.append(("read", path, scope, params))
         if path == "/agent/config":
             return ApiResult(200, {"data": self.config})
@@ -41,7 +43,7 @@ class FakeApi:
             return ApiResult(200, {"data": self.lookup})
         return ApiResult(200, {"data": {"id": 7}})
 
-    def write(self, method, path, scope, body, idempotency_key, dry_run):
+    async def write(self, method, path, scope, body, idempotency_key, dry_run):
         self.calls.append(("write", method, path, scope, body, idempotency_key, dry_run))
         if self.writes_responses:
             return self.writes_responses.pop(0)
@@ -64,7 +66,7 @@ class FakeLlm:
         self.requests = []
         self.messages = self
 
-    def create(self, **kwargs):
+    async def create(self, **kwargs):
         self.requests.append(json.loads(json.dumps(kwargs, default=lambda o: o.__dict__)))
         return self.responses.pop(0)
 
@@ -80,13 +82,20 @@ def fresh_config_cache():
     agent_engine.clear_config_cache()
 
 
+def kb_returning(chunks):
+    async def kb_search(*_):
+        return chunks
+
+    return kb_search
+
+
 def run(llm, api, **overrides):
     params = dict(
         tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
         messages=[{"role": "user", "content": "Hi, do you have maths classes for my 8 year old?"}], test_mode=True,
     )
     params.update(overrides)
-    return run_agent(AgentRunInput(**params), api=api, llm=llm, kb_search=lambda *a: ["Maths for ages 6-12."])
+    return asyncio.run(run_agent(AgentRunInput(**params), api=api, llm=llm, kb_search=kb_returning(["Maths for ages 6-12."])))
 
 
 def test_test_mode_writes_are_dry_runs_with_one_idempotency_key_each():
@@ -170,7 +179,7 @@ def test_knowledge_base_filter_is_tenant_and_documents():
     conditions = {c.key: c.match for c in query_filter.must}
     assert conditions["tenant_id"].value == "1"
     assert conditions["doc_id"].any == ["doc-1", "doc-2"]
-    assert search_knowledge_base(1, "anything", []) == []
+    assert asyncio.run(search_knowledge_base(1, "anything", [])) == []
 
 
 def test_search_uses_the_agents_documents_and_reports_a_step():
@@ -179,11 +188,15 @@ def test_search_uses_the_agents_documents_and_reports_a_step():
     llm = FakeLlm([response("tool_use", tool_use("search_knowledge_base", {"query": "maths classes"}, "k")),
                    response("end_turn", text("Yes, we do."))])
 
-    result = run_agent(
+    async def kb_search(tenant, q, docs):
+        seen.append((tenant, q, docs))
+        return ["Maths for ages 6-12."]
+
+    result = asyncio.run(run_agent(
         AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
                       messages=[{"role": "user", "content": "maths?"}], test_mode=True),
-        api=api, llm=llm, kb_search=lambda tenant, q, docs: seen.append((tenant, q, docs)) or ["Maths for ages 6-12."],
-    )
+        api=api, llm=llm, kb_search=kb_search,
+    ))
 
     assert seen == [(1, "maths classes", ["doc-1", "doc-2"])]
     assert result.steps == [{"type": "read", "tool": "search_knowledge_base", "label": "search knowledge base",
@@ -299,9 +312,9 @@ def test_deadline_returns_the_safe_reply_and_timed_out():
     llm = FakeLlm([])
     clock = Clock(step=50.0)
 
-    result = run_agent(AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
+    result = asyncio.run(run_agent(AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
                                      messages=[{"role": "user", "content": "Hi"}], test_mode=True),
-                       api=api, llm=llm, kb_search=lambda *a: [], clock=clock)
+                       api=api, llm=llm, kb_search=kb_returning([]), clock=clock))
 
     assert result.reply == agent_engine.SAFE_REPLY
     assert result.timed_out is True
@@ -315,7 +328,7 @@ def test_model_error_returns_the_safe_reply():
         def __init__(self):
             self.messages = self
 
-        def create(self, **kwargs):
+        async def create(self, **kwargs):
             raise anthropic.APIConnectionError(request=httpx.Request("POST", "https://bedrock.test"))
 
     result = run(BrokenLlm(), FakeApi())
@@ -333,7 +346,7 @@ def test_hand_over_flags_the_known_item():
         def __init__(self):
             self.messages = self
 
-        def create(self, **kwargs):
+        async def create(self, **kwargs):
             raise anthropic.APITimeoutError(request=httpx.Request("POST", "https://bedrock.test"))
 
     result = run(SlowLlm(), api, contact_phone="+971501234567")
@@ -347,9 +360,9 @@ def test_hand_over_flags_the_known_item():
 def test_each_model_call_gets_a_timeout_inside_the_deadline():
     llm = FakeLlm([response("end_turn", text("Hi"))])
 
-    run_agent(AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
+    asyncio.run(run_agent(AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
                             messages=[{"role": "user", "content": "Hi"}]),
-              api=FakeApi(), llm=llm, kb_search=lambda *a: [], clock=Clock())
+              api=FakeApi(), llm=llm, kb_search=kb_returning([]), clock=Clock()))
 
     assert 0 < llm.requests[0]["timeout"] <= 40.0
 
@@ -360,15 +373,15 @@ def test_laravel_calls_send_the_contact_header_and_fit_the_deadline(monkeypatch)
     sent = []
 
     class Http:
-        def request(self, method, url, **kwargs):
+        async def request(self, method, url, **kwargs):
             sent.append(kwargs)
             return httpx.Response(200, json={"data": {}})
 
     monkeypatch.setattr(mpa_client.time, "monotonic", lambda: 100.0)
     api = mpa_client.AgentApi("tutoring-club", "sales-agent", http=Http(), contact_phone="+971501234567", deadline=103.0)
 
-    api.read("/branches", "branches:read")
-    api.write("POST", "/items/5/comments", "leads:write", {"body": "x"}, idempotency_key="b:1", dry_run=True)
+    asyncio.run(api.read("/branches", "branches:read"))
+    asyncio.run(api.write("POST", "/items/5/comments", "leads:write", {"body": "x"}, idempotency_key="b:1", dry_run=True))
 
     assert [kw["headers"]["X-Agent-Contact-Phone"] for kw in sent] == ["+971501234567", "+971501234567"]
     assert [kw["timeout"] for kw in sent] == [3.0, 3.0]
@@ -376,7 +389,7 @@ def test_laravel_calls_send_the_contact_header_and_fit_the_deadline(monkeypatch)
 
     api.deadline = 99.0
     with pytest.raises(mpa_client.DeadlineExceeded):
-        api.read("/branches", "branches:read")
+        asyncio.run(api.read("/branches", "branches:read"))
 
 
 def test_tools_never_take_a_phone_from_the_model():
@@ -416,9 +429,9 @@ class FailingLookupApi(FakeApi):
         super().__init__()
         self.failure = failure
 
-    def read(self, path, scope, params=None):
+    async def read(self, path, scope, params=None):
         if path != "/contacts/lookup":
-            return super().read(path, scope, params)
+            return await super().read(path, scope, params)
         if isinstance(self.failure, Exception):
             raise self.failure
         return self.failure
@@ -453,7 +466,7 @@ def _timing_out_llm():
         def __init__(self):
             self.messages = self
 
-        def create(self, **kwargs):
+        async def create(self, **kwargs):
             raise anthropic.APITimeoutError(request=httpx.Request("POST", "https://bedrock.test"))
 
     return SlowLlm()
@@ -594,17 +607,17 @@ class RefusingApi(FakeApi):
         super().__init__(**kwargs)
         self.refuse_flags = refuse_flags
 
-    def read(self, path, scope, params=None):
+    async def read(self, path, scope, params=None):
         if path == "/items/99":
             self.calls.append(("read", path, scope, params))
             return ApiResult(404, {"message": "Not found."})
-        return super().read(path, scope, params)
+        return await super().read(path, scope, params)
 
-    def write(self, method, path, scope, body, idempotency_key, dry_run):
+    async def write(self, method, path, scope, body, idempotency_key, dry_run):
         if path in self.refuse_flags:
             self.calls.append(("write", method, path, scope, body, idempotency_key, dry_run))
             return ApiResult(500, {"message": "Server Error"})
-        return super().write(method, path, scope, body, idempotency_key, dry_run)
+        return await super().write(method, path, scope, body, idempotency_key, dry_run)
 
 
 def test_a_refused_item_is_never_the_hand_over_target():
@@ -612,7 +625,7 @@ def test_a_refused_item_is_never_the_hand_over_target():
     llm = FakeLlm([response("tool_use", tool_use("get_item_info", {"item_id": 99}, "a"))])
     llm.responses.append(anthropic.APITimeoutError(request=httpx.Request("POST", "https://bedrock.test")))
 
-    def create(**kwargs):
+    async def create(**kwargs):
         outcome = llm.responses.pop(0)
         if isinstance(outcome, Exception):
             raise outcome
@@ -682,3 +695,44 @@ def test_prompt_gives_the_local_date_time_and_weekday():
     dynamic = agent_engine.build_system(ZONES, None, run_input, now=NOW_UTC)[1]["text"]
 
     assert '"local_time": "Tuesday 2026-11-24 01:30"' in dynamic and '"timezone": "Asia/Dubai"' in dynamic
+
+
+def test_waiting_runs_overlap_instead_of_queueing():
+    class SlowLlm:
+        def __init__(self):
+            self.messages = self
+
+        async def create(self, **kwargs):
+            await asyncio.sleep(0.3)
+            return response("end_turn", text("Hi"))
+
+    def one_run():
+        return run_agent(AgentRunInput(tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent",
+                                       messages=[{"role": "user", "content": "Hi"}], test_mode=True),
+                         api=FakeApi(), llm=SlowLlm(), kb_search=kb_returning([]))
+
+    async def both():
+        started = time.monotonic()
+        results = await asyncio.gather(one_run(), one_run())
+        return results, time.monotonic() - started
+
+    results, elapsed = asyncio.run(both())
+
+    assert [r.reply for r in results] == ["Hi", "Hi"]
+    assert elapsed < 0.5
+
+
+def test_agent_api_shares_one_http_client_and_shutdown_closes_it():
+    from app import mpa_client
+
+    async def scenario():
+        first = mpa_client.AgentApi("tutoring-club", "sales-agent")
+        second = mpa_client.AgentApi("tutoring-club", "other-agent")
+        shared = first._http
+        same = shared is second._http
+        await mpa_client.close_shared_http()
+        return same, shared.is_closed, mpa_client.AgentApi("tutoring-club", "sales-agent")._http is not shared
+
+    same, closed, fresh = asyncio.run(scenario())
+
+    assert same and closed and fresh

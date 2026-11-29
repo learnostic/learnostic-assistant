@@ -58,6 +58,24 @@ def update_knowledge_base_status(tenant_name: str, doc_id: str, status: str, err
                 time.sleep(attempt + 1)
 
 
+_shared_http: httpx.AsyncClient | None = None
+
+
+def shared_http() -> httpx.AsyncClient:
+    """One connection pool for every agent run, reused across requests; closed when the app shuts down."""
+    global _shared_http
+    if _shared_http is None or _shared_http.is_closed:
+        _shared_http = httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, follow_redirects=True)
+    return _shared_http
+
+
+async def close_shared_http() -> None:
+    global _shared_http
+    if _shared_http is not None:
+        await _shared_http.aclose()
+        _shared_http = None
+
+
 @dataclass
 class ApiResult:
     status: int
@@ -81,7 +99,7 @@ class AgentApi:
         self,
         tenant_domain: str,
         agent_key: str,
-        http: httpx.Client | None = None,
+        http: httpx.AsyncClient | None = None,
         contact_phone: str | None = None,
         deadline: float | None = None,
     ):
@@ -91,7 +109,7 @@ class AgentApi:
         self.contact_phone = contact_phone
         # time.monotonic() value after which no call is started; each call's timeout fits in what's left.
         self.deadline = deadline
-        self._http = http or httpx.Client(timeout=_TIMEOUT_SECONDS, follow_redirects=True)
+        self._http = http or shared_http()
 
     def call_timeout(self) -> float:
         if self.deadline is None:
@@ -104,16 +122,16 @@ class AgentApi:
     def url(self, path: str) -> str:
         return f"{_base_url()}/internal/v1/t/{self.tenant_domain}{path}"
 
-    def read(self, path: str, scope: str, params: dict | None = None) -> ApiResult:
-        return self._send("GET", path, scope, params=params)
+    async def read(self, path: str, scope: str, params: dict | None = None) -> ApiResult:
+        return await self._send("GET", path, scope, params=params)
 
-    def write(self, method: str, path: str, scope: str, body: dict, idempotency_key: str, dry_run: bool) -> ApiResult:
+    async def write(self, method: str, path: str, scope: str, body: dict, idempotency_key: str, dry_run: bool) -> ApiResult:
         headers = {"Idempotency-Key": idempotency_key}
         if dry_run:
             headers["X-Dry-Run"] = "1"
-        return self._send(method, path, scope, json_body=body, extra_headers=headers)
+        return await self._send(method, path, scope, json_body=body, extra_headers=headers)
 
-    def _send(
+    async def _send(
         self,
         method: str,
         path: str,
@@ -129,7 +147,7 @@ class AgentApi:
         headers.update(extra_headers or {})
         timeout = self.call_timeout()
         try:
-            response = self._http.request(
+            response = await self._http.request(
                 method, self.url(path), params=params, json=json_body, headers=headers, timeout=timeout
             )
         except httpx.HTTPError as exc:
