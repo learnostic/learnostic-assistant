@@ -243,8 +243,6 @@ class AgentRunRequest(BaseModel):
     contact_phone: str | None = None
     branch_id: int | None = None
     test_mode: bool = False
-    conversation_ref: str | None = None
-    session_id: str | None = None
     message_ref: str | None = None
 
 
@@ -266,8 +264,6 @@ def _run(request: AgentRunRequest, test_mode: bool) -> AgentRunResponse:
                 contact_phone=request.contact_phone,
                 branch_id=request.branch_id,
                 test_mode=test_mode,
-                conversation_ref=request.conversation_ref,
-                session_id=request.session_id,
                 message_ref=request.message_ref,
             )
         )

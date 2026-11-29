@@ -481,49 +481,18 @@ def test_hand_over_without_a_phone_flags_nothing():
     assert result.timed_out is True
 
 
-def test_live_run_records_its_conversation_and_only_real_actions():
-    api = FakeApi(writes=[ApiResult(201, {"data": {"id": 77}}), ApiResult(201, {"data": {}}), ApiResult(201, {"data": {}}), ApiResult(201, {"data": {}})])
+def test_a_live_run_writes_only_its_tools_and_sends_no_conversation_headers():
+    api = FakeApi(writes=[ApiResult(201, {"data": {"id": 77}})])
     llm = FakeLlm([
-        response("tool_use", tool_use("search_knowledge_base", {"query": "class times"}, "a")),
         response("tool_use", tool_use("create_item", {"pipeline": "leads", "name": "Ann"}, "b")),
-        response("tool_use", tool_use("flag_attention_needed", {"reason_code": "callback_requested", "reason": "Call me"}, "c")),
         response("end_turn", text("Done!")),
     ])
 
-    run(llm, api, contact_phone="+971501234567", test_mode=False, conversation_ref="conv-9", session_id="sess-1", message_ref="msg-3")
+    result = run(llm, api, contact_phone="+971501234567", test_mode=False, message_ref="msg-3")
 
-    record = [c for c in api.calls if c[0] == "write" and c[2] == "/contact-events"]
-    assert len(record) == 1
-    body, dry_run = record[0][4], record[0][6]
-    assert body == {
-        "session_id": "sess-1", "conversation_ref": "conv-9", "message_ref": "msg-3",
-        "actions": [{"summary": "Created item in Leads", "item_id": 77, "message_ref": "msg-3"}],
-    }
-    assert dry_run is False
-    assert (api.conversation_ref, api.message_ref, api.session_id) == ("conv-9", "msg-3", "sess-1")
-    assert not [c for c in api.calls if c[2] == "/agent/runs"]
-
-
-def test_answers_only_run_still_records_its_conversation():
-    api = FakeApi()
-
-    run(FakeLlm([response("end_turn", text("Hi"))]), api, contact_phone="+971501234567", test_mode=False, session_id="sess-2")
-
-    record = [c for c in api.calls if c[0] == "write" and c[2] == "/contact-events"]
-    assert [r[4] for r in record] == [{"session_id": "sess-2", "actions": []}]
-
-
-@pytest.mark.parametrize("overrides", [
-    {"test_mode": True, "contact_phone": "+971501234567", "session_id": "s"},
-    {"test_mode": False, "session_id": "s"},
-    {"test_mode": False, "contact_phone": "+971501234567"},
-])
-def test_nothing_is_recorded_in_test_mode_without_a_phone_or_without_a_session(overrides):
-    api = FakeApi()
-
-    run(FakeLlm([response("end_turn", text("Hi"))]), api, **overrides)
-
-    assert not [c for c in api.calls if c[0] == "write" and c[2] == "/contact-events"]
+    assert result.reply == "Done!"
+    assert [c[2] for c in api.calls if c[0] == "write"] == ["/pipelines/leads/items"]
+    assert not hasattr(api, "conversation_ref") and not hasattr(api, "session_id")
 
 
 def test_model_gets_the_tenants_reason_codes():
@@ -538,14 +507,13 @@ def test_model_gets_the_tenants_reason_codes():
     assert flag["input_schema"]["required"] == ["reason_code", "reason"]
 
 
-def test_engine_hand_over_uses_agent_failed_and_the_runs_message_refs():
+def test_engine_hand_over_uses_agent_failed():
     api = FakeApi(lookup={"found": True, "students": [], "parents": [], "items": [{"id": 41, "stage": {"open": True}, "in_scope": True}]})
 
-    run(_timing_out_llm(), api, contact_phone="+971501234567", test_mode=False, conversation_ref="conv-1", message_ref="msg-9", session_id="s")
+    run(_timing_out_llm(), api, contact_phone="+971501234567", test_mode=False, message_ref="msg-9")
 
     flag = next(c for c in api.calls if c[0] == "write" and c[2] == "/items/41/attention")
     assert flag[4]["reason_code"] == "agent_failed"
-    assert (api.conversation_ref, api.message_ref) == ("conv-1", "msg-9")
 
 
 @pytest.mark.parametrize("tool", ["create_student", "create_parent", "book_assessment"])
@@ -553,18 +521,16 @@ def test_booking_and_profile_tools_require_an_item(tool):
     assert "item_id" in TOOLS_BY_NAME[tool].required
 
 
-def test_item_first_action_passes_the_item_and_records_it():
+def test_item_first_action_passes_the_item():
     config = {**CONFIG, "effective_tools": [*CONFIG["effective_tools"], "create_or_update_profile"]}
     api = FakeApi(config=config, writes=[ApiResult(201, {"data": {"id": 5}}), ApiResult(201, {"data": {}})])
     args = {"item_id": 41, "first_name": "Sam", "last_name": "Lee", "status": "prospective", "branch_id": 2}
     llm = FakeLlm([response("tool_use", tool_use("create_student", args, "a")), response("end_turn", text("Done"))])
 
-    run(llm, api, contact_phone="+971501234567", test_mode=False, session_id="s", message_ref="m")
+    run(llm, api, contact_phone="+971501234567", test_mode=False, message_ref="m")
 
     create = next(c for c in api.calls if c[0] == "write" and c[2] == "/students")
     assert create[4]["item_id"] == 41
-    record = next(c for c in api.calls if c[0] == "write" and c[2] == "/contact-events")
-    assert record[4]["actions"] == [{"summary": "Created student profile Sam Lee", "item_id": 41, "message_ref": "m"}]
 
 
 PHONE = "+971501234567"
@@ -679,7 +645,7 @@ def test_hand_over_reports_when_no_flag_could_be_made():
 
 def _live_keys(llm_script):
     api = FakeApi()
-    run(FakeLlm(llm_script), api, contact_phone=PHONE, test_mode=False, session_id="s", message_ref="wamid.7")
+    run(FakeLlm(llm_script), api, contact_phone=PHONE, test_mode=False, message_ref="wamid.7")
     return [c[5] for c in api.calls if c[0] == "write"]
 
 
@@ -695,8 +661,7 @@ def test_a_retried_run_reuses_the_same_idempotency_keys():
     first, retry = _live_keys(script("Asked about maths")), _live_keys(script("Wants maths classes"))
 
     assert first == retry
-    assert first[:3] == ["wamid.7:create_item:leads:1", "wamid.7:add_comment:5:1", "wamid.7:add_comment:5:2"]
-    assert first[-1] == "wamid.7:contact_events"
+    assert first == ["wamid.7:create_item:leads:1", "wamid.7:add_comment:5:1", "wamid.7:add_comment:5:2"]
 
 
 NOW_UTC = datetime(2026, 11, 23, 21, 30, tzinfo=timezone.utc)

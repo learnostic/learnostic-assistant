@@ -32,9 +32,7 @@ class AgentRunInput:
     contact_phone: str | None = None
     branch_id: int | None = None
     test_mode: bool = False
-    # WhatsApp conversation id, session and the batch's last message, stored on the contact's timeline entries.
-    conversation_ref: str | None = None
-    session_id: str | None = None
+    # The batch's last WhatsApp message id; it keeps a retried run's writes on the same Idempotency-Keys.
     message_ref: str | None = None
 
 
@@ -99,7 +97,7 @@ TOOL_SPECS: list[ToolSpec] = [
              {"item_id": _INT, "note": _STR, "due_date": _STR, "type": _STR}, ["item_id", "note", "due_date"], "leads:write"),
     ToolSpec("flag_attention_needed", "flag_attention_needed", "write", "flag for attention", "tools",
              "Ask staff to look at this contact: a reason_code and a short reason. Give item_id when you know which item it's about; "
-             "leave it out when it's unclear, and staff see it on all the contact's open items.",
+             "leave it out when it's unclear, and it goes on the contact's most recent open item.",
              {"item_id": _INT, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"], "leads:write"),
     ToolSpec("create_item", "create_or_update_item", "write", "create item", "pipelines",
              "Create a CRM item in a pipeline (by slug) for this conversation's contact; their phone is added automatically. "
@@ -294,9 +292,6 @@ class _ToolRunner:
         self.simulated_items: dict[int, dict] = {}
         # An item this run is about (from the lookup, a tool call, or a create); flagged if the run has to hand over.
         self.known_item_id: int | None = None
-        # Real actions taken in this live run, recorded on the contact's timeline at the end.
-        self.recorded: list[dict] = []
-        self.pipeline_names = {p.get("slug"): p.get("name") for p in (config.get("routing") or {}).get("pipelines", []) if p.get("slug")}
 
     def execute(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
         try:
@@ -356,9 +351,6 @@ class _ToolRunner:
             if isinstance(created_id, int):
                 self.known_item_id = created_id
 
-        if result.ok and not self.run.test_mode:
-            self._remember_action(spec, args)
-
         if simulated and spec.name == "create_item":
             placeholder = -len(self.simulated_items) - 1
             data = dict((result.body.get("would") or {}).get("result") or {})
@@ -405,7 +397,7 @@ class _ToolRunner:
             case "create_follow_up":
                 return "POST", f"/items/{int(a['item_id'])}/follow-ups", pick("note", "due_date", "type")
             case "flag_attention_needed":
-                # No item means contact-level: staff see it on each open item of this contact.
+                # No item: Laravel puts it on the contact's most recent open item.
                 if a.get("item_id") is None:
                     return "POST", "/attention", pick("reason_code", "reason")
                 return "POST", f"/items/{int(a['item_id'])}/attention", pick("reason_code", "reason")
@@ -445,35 +437,6 @@ class _ToolRunner:
         if body.get("dry_run"):
             body = {"data": (body.get("would") or {}).get("result")}
         return json.dumps(body, ensure_ascii=False, default=str)
-
-    # Only real actions reach the timeline; reads, plain answers and attention flags don't.
-    def _remember_action(self, spec: ToolSpec, args: dict) -> None:
-        match spec.name:
-            case "create_item":
-                pipeline = args.get("pipeline")
-                summary = f"Created item in {self.pipeline_names.get(pipeline) or pipeline}"
-            case "move_stage":
-                summary = f"Moved to {args.get('stage')}"
-            case "add_comment":
-                summary = f"Added a comment: {str(args.get('body', ''))[:120]}"
-            case "create_follow_up":
-                summary = f"Created a follow-up for {args.get('due_date')}"
-            case "set_item_type":
-                summary = "Set the item type"
-            case "book_assessment":
-                summary = f"Booked an assessment for {args.get('start_time')}"
-            case "create_student" | "create_parent":
-                kind = "student" if spec.name == "create_student" else "parent"
-                summary = f"Created {kind} profile {args.get('first_name', '')} {args.get('last_name', '')}".strip()
-            case _:
-                return
-        item_id = args.get("item_id") if isinstance(args.get("item_id"), int) else self.known_item_id
-        action: dict[str, Any] = {"summary": summary}
-        if isinstance(item_id, int) and item_id > 0:
-            action["item_id"] = item_id
-        if self.run.message_ref:
-            action["message_ref"] = self.run.message_ref
-        self.recorded.append(action)
 
     @staticmethod
     def _detail(spec: ToolSpec, args: dict, result: ApiResult) -> str | None:
@@ -626,9 +589,6 @@ def run_agent(
 
     api = api or AgentApi(run.tenant_domain, run.agent_key, contact_phone=run.contact_phone)
     api.contact_phone = run.contact_phone
-    api.conversation_ref = run.conversation_ref
-    api.message_ref = run.message_ref
-    api.session_id = run.session_id
     api.deadline = work_deadline
     if llm is None:
         from app.llm import client as llm
@@ -660,27 +620,7 @@ def run_agent(
     tools = available_tools(config)
     system = build_system(config, lookup, run)
 
-    result = _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
-    _record_contact_events(runner, api, deadline)
-    return result
-
-
-def _record_contact_events(runner: "_ToolRunner", api: AgentApi, deadline: float) -> None:
-    """Live runs record the session's conversation (once) and their real actions; test runs save nothing, and a failure never affects the reply."""
-    run = runner.run
-    if run.test_mode or not run.contact_phone or not run.session_id:
-        return
-    body: dict[str, Any] = {"session_id": run.session_id, "actions": runner.recorded}
-    if run.conversation_ref:
-        body["conversation_ref"] = run.conversation_ref
-    if run.message_ref:
-        body["message_ref"] = run.message_ref
-    api.deadline = deadline
-    try:
-        key = f"{run.message_ref}:contact_events" if run.message_ref else f"{runner.batch_id}:events"
-        api.write("POST", "/contact-events", "leads:write", body, idempotency_key=key, dry_run=False)
-    except MpaClientError:
-        pass
+    return _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
 
 
 def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:

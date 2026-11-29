@@ -76,9 +76,6 @@ class AgentApi:
     """Calls mpa-app's /internal/v1/t/{tenant} agent routes as one agent (service JWT + X-Service-Agent-Key)."""
 
     CONTACT_HEADER = "X-Agent-Contact-Phone"
-    CONVERSATION_HEADER = "X-Agent-Conversation-Ref"
-    MESSAGE_HEADER = "X-Agent-Message-Ref"
-    SESSION_HEADER = "X-Agent-Session-Id"
 
     def __init__(
         self,
@@ -92,10 +89,6 @@ class AgentApi:
         self.agent_key = agent_key
         # Set by the engine from the run input, never by the model; Laravel scopes contact records to it.
         self.contact_phone = contact_phone
-        # Stored by Laravel on attention requests and timeline entries; failures dedupe on conversation + message.
-        self.conversation_ref: str | None = None
-        self.message_ref: str | None = None
-        self.session_id: str | None = None
         # time.monotonic() value after which no call is started; each call's timeout fits in what's left.
         self.deadline = deadline
         self._http = http or httpx.Client(timeout=_TIMEOUT_SECONDS, follow_redirects=True)
@@ -133,9 +126,6 @@ class AgentApi:
         headers = service_auth_headers([scope], agent_key=self.agent_key)
         if self.contact_phone:
             headers[self.CONTACT_HEADER] = self.contact_phone
-        for header, value in ((self.CONVERSATION_HEADER, self.conversation_ref), (self.MESSAGE_HEADER, self.message_ref), (self.SESSION_HEADER, self.session_id)):
-            if value:
-                headers[header] = value
         headers.update(extra_headers or {})
         timeout = self.call_timeout()
         try:
