@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: qdrant
+  namespace: learnostic-assistant-development
+  labels:
+    app: qdrant
+    environment: development
+spec:
+  serviceName: qdrant
+  replicas: 1
+  selector:
+    matchLabels:
+      app: qdrant
+  template:
+    metadata:
+      labels:
+        app: qdrant
+        environment: development
+    spec:
+      # No serviceAccountName: Qdrant makes no AWS calls, so it shouldn't get the
+      # app's Pod Identity (Secrets Manager/Bedrock) permissions.
+      nodeSelector:
+        nodepool: small-instances
+      containers:
+        - name: qdrant
+          # Same version as docker-compose.yml.
+          image: docker.io/qdrant/qdrant:v1.19.1
+          ports:
+            - name: http
+              containerPort: 6333
+            - name: grpc
+              containerPort: 6334
+          volumeMounts:
+            - name: qdrant-data
+              mountPath: /qdrant/storage
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 6333
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 6333
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: 6333
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 18
+  # One EBS disk for the pod, kept across restarts. gp3 is the cluster-wide
+  # StorageClass created by llm-ops-infra (allowVolumeExpansion: true).
+  volumeClaimTemplates:
+    - metadata:
+        name: qdrant-data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 10Gi

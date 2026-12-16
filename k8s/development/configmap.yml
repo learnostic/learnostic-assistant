@@ -14,5 +14,8 @@ data:
   LEARNOSTIC_DB_REPLICA_ENDPOINT: "myprivateacademy-chatbot-replica.crv8gi2ttjrb.eu-west-1.rds.amazonaws.com"
   BEDROCK_MODEL_ID: anthropic.claude-sonnet-5
 
+  # In-cluster Qdrant (qdrant-service.yml).
+  QDRANT_URL: "http://qdrant:6333"
+
   LANGFUSE_PUBLIC_KEY: pk-lf-c6f27495-1e36-49c5-8032-d6797dd10143
   LANGFUSE_BASE_URL: http://k8s-langfuse-langfuse-373f325c40-3dfc67745ff075fc.elb.eu-west-1.amazonaws.com
