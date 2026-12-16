@@ -79,7 +79,7 @@ class FakeHttp:
         self.outcomes = list(outcomes)
         self.calls = []
 
-    async def post(self, url, json, headers):
+    async def post(self, url, json, headers, timeout=None):
         self.calls.append((url, json, headers))
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception):
@@ -105,8 +105,8 @@ def callback_http(monkeypatch):
     return install
 
 
-def test_the_callback_retries_until_whatsapp_api_answers(callback_http):
-    http = callback_http([httpx.ConnectError("down"), 502, 200])
+def test_the_callback_retries_only_while_whatsapp_api_is_unreachable(callback_http):
+    http = callback_http([httpx.ConnectError("down"), httpx.ConnectError("down"), 200])
 
     assert asyncio.run(whatsapp_callback.report_agent_reply("tutoringclub", "conv-1", {"outcome": "replied"})) is True
     assert len(http.calls) == 3
@@ -115,11 +115,15 @@ def test_the_callback_retries_until_whatsapp_api_answers(callback_http):
     assert headers["x-internal-api-key"] == "wa-key"
 
 
-def test_a_refused_callback_isnt_retried_and_a_dead_one_gives_up(callback_http):
-    refused = callback_http([404])
+@pytest.mark.parametrize("outcome", [500, 404, httpx.ReadTimeout("slow")])
+def test_a_callback_that_reached_whatsapp_api_is_never_retried(callback_http, outcome):
+    # The reply may already be on its way to Meta, so a retry could send it twice.
+    http = callback_http([outcome])
     assert asyncio.run(whatsapp_callback.report_agent_reply("t", "c", {})) is False
-    assert len(refused.calls) == 1
+    assert len(http.calls) == 1
 
-    dead = callback_http([500, 500, 500, 500])
+
+def test_a_dead_whatsapp_api_is_given_up_on(callback_http):
+    http = callback_http([httpx.ConnectError("down")] * 4)
     assert asyncio.run(whatsapp_callback.report_agent_reply("t", "c", {})) is False
-    assert len(dead.calls) == 4
+    assert len(http.calls) == 4
