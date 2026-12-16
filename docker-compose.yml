@@ -17,6 +17,16 @@ services:
       interval: 5s
       retries: 10
 
+  qdrant:
+    image: qdrant/qdrant:v1.19.1
+    container_name: learnostic-assistant-qdrant
+    ports:
+      - "${FORWARD_QDRANT_PORT:-6333}:6333"
+      - "${FORWARD_QDRANT_GRPC_PORT:-6334}:6334"
+    restart: unless-stopped
+    volumes:
+      - assistant_qdrant_data:/qdrant/storage
+
   assistant-api:
     build: .
     container_name: learnostic-assistant-api
@@ -35,6 +45,8 @@ services:
       # service name on its internal port instead.
       LEARNOSTIC_DB_REPLICA_ENDPOINT: assistant-db
       DB_PORT: 3306
+      # Reached by service name inside the compose network, same as the db.
+      QDRANT_URL: http://qdrant:6333
     volumes:
       # Reuse the host's AWS credentials/SSO session for Bedrock calls
       # instead of baking any into the image.
@@ -42,6 +54,30 @@ services:
     depends_on:
       assistant-db:
         condition: service_healthy
+      qdrant:
+        condition: service_started
+
+  # Same image as the API; reads WhatsApp agent runs from the SQS queue.
+  assistant-worker:
+    build: .
+    container_name: learnostic-assistant-worker
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LEARNOSTIC_DB_REPLICA_ENDPOINT: assistant-db
+      DB_PORT: 3306
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ~/.aws:/home/appuser/.aws:ro
+    # The image's healthcheck probes the API port, which the worker doesn't open.
+    healthcheck:
+      disable: true
+    stop_grace_period: 2m
+    depends_on:
+      qdrant:
+        condition: service_started
 
 volumes:
   assistant_mysql_data:
+  assistant_qdrant_data:

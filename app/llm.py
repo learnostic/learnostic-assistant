@@ -1,10 +1,12 @@
 import json
 
-from anthropic import AnthropicBedrockMantle
+from anthropic import AnthropicBedrockMantle, AsyncAnthropicBedrockMantle
 
 from app.config import settings
 
 client = AnthropicBedrockMantle(aws_region=settings.bedrock_region)
+# The agent engine awaits model calls, so a waiting run holds no worker thread.
+async_client = AsyncAnthropicBedrockMantle(aws_region=settings.bedrock_region)
 
 
 def _init_langfuse():
