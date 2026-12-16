@@ -57,6 +57,27 @@ services:
       qdrant:
         condition: service_started
 
+  # Same image as the API; reads WhatsApp agent runs from the SQS queue.
+  assistant-worker:
+    build: .
+    container_name: learnostic-assistant-worker
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LEARNOSTIC_DB_REPLICA_ENDPOINT: assistant-db
+      DB_PORT: 3306
+      QDRANT_URL: http://qdrant:6333
+    volumes:
+      - ~/.aws:/home/appuser/.aws:ro
+    # The image's healthcheck probes the API port, which the worker doesn't open.
+    healthcheck:
+      disable: true
+    stop_grace_period: 2m
+    depends_on:
+      qdrant:
+        condition: service_started
+
 volumes:
   assistant_mysql_data:
   assistant_qdrant_data:

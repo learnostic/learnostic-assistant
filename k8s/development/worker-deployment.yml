@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: learnostic-assistant-worker-development
+  namespace: learnostic-assistant-development
+  labels:
+    app: learnostic-assistant-worker-development
+    environment: development
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: learnostic-assistant-worker-development
+  template:
+    metadata:
+      labels:
+        app: learnostic-assistant-worker-development
+        environment: development
+    spec:
+      serviceAccountName: learnostic-assistant-development-service-account
+      nodeSelector:
+        nodepool: small-instances
+      # Lets a running job finish (run 45 s + reply callback 60 s) before the pod is killed.
+      terminationGracePeriodSeconds: 120
+      containers:
+        - name: learnostic-assistant-worker
+          image: 707650680563.dkr.ecr.eu-west-1.amazonaws.com/learnostic-assistant:main-latest
+          imagePullPolicy: Always
+          command: ["python", "-m", "app.worker"]
+          envFrom:
+            - secretRef:
+                name: learnostic-assistant-development-secrets
+            - configMapRef:
+                name: learnostic-assistant-development-config
+          volumeMounts:
+            - name: secrets-store-inline
+              mountPath: "/mnt/secrets-store"
+              readOnly: true
+      volumes:
+        - name: secrets-store-inline
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: "learnostic-assistant-development-secrets-provider"

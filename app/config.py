@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     whatsapp_api_url: str = ""
     whatsapp_internal_api_key: str = ""
 
+    # The FIFO queue whatsapp-api puts agent runs on; app.worker reads it.
+    aws_sqs_whatsapp_agent_runs_fifo_url: str = ""
+    # Runs worked on at once; FIFO still keeps each conversation's runs in order.
+    agent_worker_concurrency: int = 5
+
     class Config:
         env_file = ".env"
 
