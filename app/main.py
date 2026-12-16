@@ -10,11 +10,12 @@ from pydantic import BaseModel
 
 from botocore.exceptions import ClientError
 
-from app.agent_engine import AgentRunInput, EngineError, run_agent
+from app.agent_engine import AgentRunInput, AgentSwitchedOff, EngineError, run_agent
 from app.config import settings
 from app.db import run_query
 from app.knowledge_base_pipeline import process_deletion, process_resource
 from app.mpa_client import close_shared_http
+from app import whatsapp_callback
 from app.llm import classify_lead_status, finish_trace, generate_answer, generate_answer_json, generate_pdf_answer_stream, generate_sql, start_trace
 from app.pdf_qa import get_index
 from app.schema_context import render_schema_context
@@ -250,9 +251,11 @@ class AgentRunRequest(BaseModel):
     agent_key: str
     messages: list[AgentMessage]
     contact_phone: str | None = None
+    contact_name: str | None = None
     branch_id: int | None = None
-    test_mode: bool = False
     message_ref: str | None = None
+    # whatsapp-api's conversation; /agent/run sends the reply back for it.
+    conversation_id: str | None = None
 
 
 class AgentRunResponse(BaseModel):
@@ -260,26 +263,34 @@ class AgentRunResponse(BaseModel):
     steps: list[dict]
     timed_out: bool = False
     handover_failed: bool = False
+    agent: dict | None = None
+
+
+def _run_input(request: AgentRunRequest, test_mode: bool) -> AgentRunInput:
+    return AgentRunInput(
+        tenant_domain=request.tenant_domain,
+        tenant_id=request.tenant_id,
+        agent_key=request.agent_key,
+        messages=[m.model_dump() for m in request.messages],
+        contact_phone=request.contact_phone,
+        contact_name=request.contact_name,
+        branch_id=request.branch_id,
+        test_mode=test_mode,
+        message_ref=request.message_ref,
+    )
 
 
 async def _run(request: AgentRunRequest, test_mode: bool) -> AgentRunResponse:
     try:
-        result = await run_agent(
-            AgentRunInput(
-                tenant_domain=request.tenant_domain,
-                tenant_id=request.tenant_id,
-                agent_key=request.agent_key,
-                messages=[m.model_dump() for m in request.messages],
-                contact_phone=request.contact_phone,
-                branch_id=request.branch_id,
-                test_mode=test_mode,
-                message_ref=request.message_ref,
-            )
-        )
+        result = await run_agent(_run_input(request, test_mode))
+    except AgentSwitchedOff as exc:
+        # Not a failure: the caller leaves the conversation to staff without flagging it (an inactive agent or WhatsApp off).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except EngineError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return AgentRunResponse(
         reply=result.reply, steps=result.steps, timed_out=result.timed_out, handover_failed=result.handover_failed,
+        agent=result.agent,
     )
 
 
@@ -289,7 +300,26 @@ async def agent_test(request: AgentRunRequest) -> AgentRunResponse:
     return await _run(request, test_mode=True)
 
 
-@app.post("/agent/run", response_model=AgentRunResponse, dependencies=[Depends(_verify_internal_api_key)])
-async def agent_run(request: AgentRunRequest) -> AgentRunResponse:
-    # Not wired to WhatsApp yet; the session layer will call this.
-    return await _run(request, test_mode=request.test_mode)
+@app.post("/agent/run", status_code=202, dependencies=[Depends(_verify_internal_api_key)])
+async def agent_run(request: AgentRunRequest, background_tasks: BackgroundTasks) -> dict[str, str]:
+    # Always live; accepted at once, and the outcome is sent back to whatsapp-api for the conversation.
+    if not request.conversation_id:
+        raise HTTPException(status_code=422, detail="conversation_id is required")
+    if not whatsapp_callback.configured():
+        raise HTTPException(status_code=503, detail="The WhatsApp callback isn't configured on this server.")
+    background_tasks.add_task(_run_and_report, request)
+    return {"status": "accepted"}
+
+
+async def _run_and_report(request: AgentRunRequest) -> None:
+    payload: dict = {"message_ref": request.message_ref, "reply": "", "agent": None, "handover_failed": False, "detail": None}
+    try:
+        result = await run_agent(_run_input(request, test_mode=False))
+        payload.update(outcome="replied", reply=result.reply, agent=result.agent, handover_failed=result.handover_failed)
+    except AgentSwitchedOff as exc:
+        payload.update(outcome="agent_off", detail=str(exc))
+    except Exception as exc:  # noqa: BLE001 - any failure still has to reach whatsapp-api
+        print(f"[agent run] failed for {request.conversation_id}: {exc!r}", flush=True)
+        payload.update(outcome="failed", detail=str(exc))
+
+    await whatsapp_callback.report_agent_reply(request.tenant_domain, request.conversation_id, payload)

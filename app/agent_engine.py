@@ -1,6 +1,7 @@
 """One agent runner for the Test agent chat (test_mode) and, later, WhatsApp: config, lookup, prompt, tool loop, steps."""
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -14,6 +15,8 @@ import anthropic
 from app.config import settings
 from app.mpa_client import AgentApi, ApiResult, MpaClientError
 
+logger = logging.getLogger(__name__)
+
 _TOOL_RESULT_MAX_CHARS = 8000
 
 UsedNode = Literal["knowledge_base", "tools", "pipelines"]
@@ -23,6 +26,14 @@ class EngineError(Exception):
     """A failure the caller should surface as a readable error (Laravel or the model unreachable)."""
 
 
+class AgentSwitchedOff(Exception):
+    """Staff switched the agent (or its WhatsApp) off, so the run is declined before the model is called."""
+
+
+# Laravel's code for an inactive agent (ResolveServiceAgent::AGENT_INACTIVE).
+AGENT_INACTIVE = "agent_inactive"
+
+
 @dataclass
 class AgentRunInput:
     tenant_domain: str
@@ -30,6 +41,8 @@ class AgentRunInput:
     agent_key: str
     messages: list[dict]
     contact_phone: str | None = None
+    # The name the contact set on their WhatsApp profile.
+    contact_name: str | None = None
     branch_id: int | None = None
     test_mode: bool = False
     # The batch's last WhatsApp message id; it keeps a retried run's writes on the same Idempotency-Keys.
@@ -43,6 +56,8 @@ class AgentRunResult:
     timed_out: bool = False
     # The safe reply went out but staff couldn't be flagged; the session layer must flag the conversation itself.
     handover_failed: bool = False
+    # Who replied, so the session layer can save the message under the agent's id and name.
+    agent: dict | None = None
 
 
 @dataclass
@@ -73,6 +88,8 @@ class ToolSpec:
 _STR = {"type": "string"}
 _INT = {"type": "integer"}
 
+LOOK_UP_CONTACT = "look_up_contact"
+
 # Model-facing tools; each maps to one tool key from Laravel's AgentToolRegistry and one internal route.
 TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("look_up_contact", "look_up_contact", "read", "look up contact", "tools",
@@ -86,9 +103,9 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("get_parent_info", "get_parent_info", "read", "read parent", "tools",
              "Read a parent's contact details and linked students.", {"parent_id": _INT}, ["parent_id"]),
     ToolSpec("get_branches", "get_branches", "read", "read branches", "tools",
-             "List the academy's branches with location and opening hours.", {}, [], scope="branches:read"),
+             "List the branches with location and opening hours.", {}, [], scope="branches:read"),
     ToolSpec("search_knowledge_base", "search_knowledge_base", "read", "search knowledge base", "knowledge_base",
-             "Search the academy's knowledge base. Answer factual questions only from what this returns.",
+             "Search the knowledge base. Answer factual questions only from what this returns.",
              {"query": _STR}, ["query"]),
     ToolSpec("add_comment", "add_comment", "write", "add comment", "tools",
              "Add a note to a CRM item for staff.", {"item_id": _INT, "body": _STR}, ["item_id", "body"], "leads:write"),
@@ -176,6 +193,8 @@ async def load_agent_config(api: AgentApi) -> dict:
             return cached[1]
 
     result = await api.read("/agent/config", "leads:read")
+    if result.body.get("code") == AGENT_INACTIVE:
+        raise AgentSwitchedOff(result.message)
     if not result.ok:
         raise EngineError(f"Couldn't load the agent's configuration: {result.message}")
 
@@ -241,23 +260,34 @@ def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: dat
     routing = config.get("routing") or {}
     fallback = config.get("fallback_pipeline")
     local, zone = local_now(config, run.branch_id, now)
+    business = (agent.get("business_name") or "").strip()
     context = {
         "agent_name": agent.get("name"),
+        "business_name": business or None,
         "local_time": local.strftime("%A %Y-%m-%d %H:%M"),
         "timezone": zone,
         "default_pipeline": fallback,
         "pipelines": routing.get("pipelines", []),
         "whatsapp_number_branch_id": run.branch_id,
     }
-    if run.contact_phone:
+    if run.contact_phone and LOOK_UP_CONTACT not in (config.get("effective_tools") or []):
+        contact = {"phone_number": run.contact_phone, "lookup": None}
+        scenario = "unknown contact (you have no access to contact records)"
+    elif run.contact_phone:
         contact = {"phone_number": run.contact_phone, "lookup": lookup}
         scenario = "existing contact" if (lookup or {}).get("found") else "new contact"
     else:
         contact = {"phone_number": None, "lookup": None}
         scenario = "new contact (no phone number is known in this chat)"
 
+    # Without a name, the model says "the center" rather than invent one.
+    identity = f"Your name is {agent.get('name') or 'the assistant'}. " + (
+        f"You are the assistant of {business}." if business else "The center's name isn't known, so call it the center."
+    )
+    if run.contact_name and run.contact_name.strip():
+        contact = {**contact, "whatsapp_name": run.contact_name.strip()}
     dynamic = (
-        f"# Context\nYour name is {agent.get('name') or 'the assistant'}.\nScenario: {scenario}.\n"
+        f"# Context\n{identity}\nScenario: {scenario}.\n"
         f"```json\n{json.dumps({**context, 'contact': contact}, ensure_ascii=False, default=str)}\n```"
     )
     return [
@@ -267,14 +297,21 @@ def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: dat
 
 
 def trim_history(messages: list[dict]) -> list[dict]:
-    """Last N user/assistant turns, starting at a user message (the API needs that)."""
+    """The whole conversation as user/assistant turns, starting and ending with a user message (the API needs that); nothing is cut."""
     clean = [
         {"role": m["role"], "content": str(m.get("content", ""))}
         for m in messages
         if m.get("role") in ("user", "assistant") and str(m.get("content", "")).strip()
-    ][-settings.agent_max_history_messages:]
+    ]
     while clean and clean[0]["role"] != "user":
         clean.pop(0)
+    # The model needs the last turn to be the contact's, so our messages sent after it become a note on it.
+    trailing = []
+    while clean and clean[-1]["role"] == "assistant":
+        trailing.insert(0, clean.pop()["content"])
+    if clean and trailing:
+        notes = "\n".join(f"[Sent to the contact after this message: {text}]" for text in trailing)
+        clean[-1] = {"role": "user", "content": f"{clean[-1]['content']}\n\n{notes}"}
     return clean
 
 
@@ -560,11 +597,13 @@ async def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, caus
     item_id = runner.known_item_id
     flagged = False
     api.deadline = deadline
+    # With the CRM switched off there's nothing to flag in; handover_failed tells the caller to mark the chat itself.
+    may_flag = spec.tool_key in (runner.config.get("effective_tools") or [])
 
-    if item_id is not None:
+    if may_flag and item_id is not None:
         flagged = not (await runner.execute(spec, {"item_id": item_id, **args}))[1]
     # A refused item flag (deleted item, CRM error) falls back to the contact, so the hand-over is never lost.
-    if not flagged and runner.run.contact_phone:
+    if may_flag and not flagged and runner.run.contact_phone:
         flagged = not (await runner.execute(spec, args))[1]
 
     runner._step("read", cause, _HANDOVER_LABELS[cause], "tools", None, simulated=False)
@@ -600,11 +639,15 @@ async def run_agent(
     except MpaClientError as exc:
         raise EngineError(f"Couldn't reach the CRM: {exc}") from exc
 
+    # The test chat still runs, so staff can try an agent before switching it on.
+    if not run.test_mode and (config.get("modules") or {}).get("whatsapp") is not True:
+        raise AgentSwitchedOff(f"{(config.get('agent') or {}).get('name') or 'The agent'}'s WhatsApp is switched off.")
+
     runner = _ToolRunner(api, config, run, kb_search)
 
-    # The lookup runs in code before the model, and only for the conversation's own phone.
+    # The lookup runs in code before the model, only for the conversation's own phone and only when the agent may use it.
     lookup = None
-    if run.contact_phone:
+    if run.contact_phone and LOOK_UP_CONTACT in (config.get("effective_tools") or []):
         try:
             result = await api.read("/contacts/lookup", "leads:read")
             lookup = result.body.get("data") if result.ok else {"error": result.message}
@@ -620,7 +663,10 @@ async def run_agent(
     tools = available_tools(config)
     system = build_system(config, lookup, run)
 
-    return await _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
+    result = await _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
+    agent = config.get("agent") or {}
+    result.agent = {"id": agent.get("id"), "name": agent.get("name")}
+    return result
 
 
 async def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:
@@ -641,8 +687,11 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
                 timeout=remaining,
             )
         except anthropic.APITimeoutError:
+            logger.warning("Agent model call timed out (tenant %s)", runner.run.tenant_domain)
             return await _hand_over(runner, api, deadline, "deadline")
-        except (anthropic.APIStatusError, anthropic.APIConnectionError):
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as exc:
+            logger.warning("Agent model call failed (tenant %s, status %s): %s",
+                           runner.run.tenant_domain, getattr(exc, "status_code", None), exc)
             return await _hand_over(runner, api, deadline, "model_error")
 
         if response.stop_reason == "refusal":

@@ -49,12 +49,15 @@ class Settings(BaseSettings):
 
     # Agent engine.
     agent_config_cache_seconds: int = 60
-    agent_max_history_messages: int = 50
     agent_max_tool_rounds: int = 8
     agent_max_tokens: int = 4096
     # Hard limit per run (engine 45 s < Laravel proxy 60 s < frontend 75 s); the last few seconds are kept for the hand-over flag.
     agent_run_deadline_seconds: float = 45.0
     agent_handover_reserve_seconds: float = 5.0
+
+    # whatsapp-api, which /agent/run calls back with the reply; the key is whatsapp-api's INTERNAL_API_KEY.
+    whatsapp_api_url: str = ""
+    whatsapp_internal_api_key: str = ""
 
     class Config:
         env_file = ".env"

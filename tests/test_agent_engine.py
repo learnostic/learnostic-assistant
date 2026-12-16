@@ -9,12 +9,12 @@ import httpx
 import pytest
 
 from app import agent_engine
-from app.agent_engine import TOOLS_BY_NAME, AgentRunInput, available_tools, run_agent, summarize_lookup, tool_definitions, trim_history
+from app.agent_engine import TOOLS_BY_NAME, AgentRunInput, AgentSwitchedOff, available_tools, run_agent, summarize_lookup, tool_definitions, trim_history
 from app.ingestion import knowledge_base_filter, search_knowledge_base
 from app.mpa_client import ApiResult, MpaClientError
 
 CONFIG = {
-    "agent": {"name": "Sage", "core_prompt": "You are Sage.", "core_guardrails": "Be kind."},
+    "agent": {"name": "Sage", "business_name": "Tutoring Club Dubai", "core_prompt": "You are Sage.", "core_guardrails": "Be kind."},
     "effective_tools": [
         "look_up_contact", "flag_attention_needed", "get_item_info", "search_knowledge_base",
         "create_or_update_item", "move_stage_or_pipeline", "set_item_type", "add_comment",
@@ -22,6 +22,7 @@ CONFIG = {
     "knowledge_base_doc_ids": ["doc-1", "doc-2"],
     "fallback_pipeline": {"slug": "enquiries", "name": "Enquiries"},
     "routing": {"pipelines": [{"slug": "leads", "name": "Leads", "description": "New enquiries", "stages": [], "types": []}]},
+    "modules": {"crm": True, "whatsapp": True, "knowledge_base": True},
 }
 
 
@@ -238,6 +239,29 @@ def test_lookup_runs_in_code_before_the_model_and_sets_the_scenario():
     assert "Scenario: existing contact" in system[1]["text"]
 
 
+def test_the_context_names_the_business_and_never_invents_one():
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi())
+    assert "Your name is Sage. You are the assistant of Tutoring Club Dubai." in llm.requests[0]["system"][1]["text"]
+
+    nameless = {**CONFIG, "agent": {**CONFIG["agent"], "business_name": None}}
+    agent_engine.clear_config_cache()
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi(config=nameless))
+    context = llm.requests[0]["system"][1]["text"]
+    assert "Your name is Sage. The center's name isn't known, so call it the center." in context
+
+
+def test_the_context_carries_the_contacts_whatsapp_name():
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi(), contact_name="  Avery Novak ")
+    assert '"whatsapp_name": "Avery Novak"' in llm.requests[0]["system"][1]["text"]
+
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi())
+    assert "whatsapp_name" not in llm.requests[0]["system"][1]["text"]
+
+
 def test_no_phone_means_new_contact_and_no_lookup():
     api = FakeApi()
     llm = FakeLlm([response("end_turn", text("Hello"))])
@@ -247,6 +271,76 @@ def test_no_phone_means_new_contact_and_no_lookup():
     assert not [c for c in api.calls if c[1] == "/contacts/lookup"]
     assert "Scenario: new contact" in llm.requests[0]["system"][1]["text"]
     assert result.steps == []
+
+
+@pytest.mark.parametrize("modules", [{"crm": True, "whatsapp": False, "knowledge_base": True}, None])
+def test_a_switched_off_whatsapp_declines_live_runs_before_the_model(modules):
+    api = FakeApi(config={**CONFIG, "modules": modules})
+    llm = FakeLlm([])
+
+    with pytest.raises(AgentSwitchedOff, match="Sage's WhatsApp is switched off."):
+        run(llm, api, test_mode=False, contact_phone="+971501234567")
+
+    assert [c[1] for c in api.calls] == ["/agent/config"]
+    assert llm.requests == []
+
+
+def test_an_inactive_agent_is_declined_like_a_switched_off_one():
+    class InactiveApi(FakeApi):
+        async def read(self, path, scope, params=None):
+            self.calls.append(("read", path, scope, params))
+            return ApiResult(403, {"message": "Sage is inactive, so it can't act.", "code": "agent_inactive"})
+
+    with pytest.raises(AgentSwitchedOff, match="Sage is inactive"):
+        run(FakeLlm([]), InactiveApi())
+
+
+def test_other_config_failures_stay_engine_errors():
+    class DownApi(FakeApi):
+        async def read(self, path, scope, params=None):
+            return ApiResult(500, {"message": "Server error"})
+
+    with pytest.raises(agent_engine.EngineError):
+        run(FakeLlm([]), DownApi())
+
+
+def test_the_result_names_the_agent_that_replied():
+    config = {**CONFIG, "agent": {**CONFIG["agent"], "id": 1}}
+    result = run(FakeLlm([response("end_turn", text("Hello"))]), FakeApi(config=config))
+
+    assert result.agent == {"id": 1, "name": "Sage"}
+
+
+def test_the_test_chat_still_runs_with_whatsapp_switched_off():
+    llm = FakeLlm([response("end_turn", text("Hello"))])
+
+    result = run(llm, FakeApi(config={**CONFIG, "modules": {"crm": True, "whatsapp": False, "knowledge_base": True}}))
+
+    assert result.reply == "Hello"
+
+
+def test_no_contact_lookup_without_the_lookup_tool():
+    crm_off = {**CONFIG, "effective_tools": ["search_knowledge_base"], "modules": {"crm": False, "whatsapp": True, "knowledge_base": True}}
+    api = FakeApi(config=crm_off)
+    llm = FakeLlm([response("end_turn", text("Hello"))])
+
+    result = run(llm, api, contact_phone="+971501234567")
+
+    assert not [c for c in api.calls if c[1] == "/contacts/lookup"]
+    assert result.steps == []
+    assert "Scenario: unknown contact (you have no access to contact records)" in llm.requests[0]["system"][1]["text"]
+
+
+def test_a_hand_over_with_the_crm_off_skips_the_flag_and_reports_it_failed():
+    crm_off = {**CONFIG, "effective_tools": ["search_knowledge_base"], "modules": {"crm": False, "whatsapp": True, "knowledge_base": True}}
+    api = FakeApi(config=crm_off)
+    llm = FakeLlm([response("end_turn"), response("end_turn")])
+
+    result = run(llm, api, contact_phone="+971501234567")
+
+    assert not [c for c in api.calls if c[0] == "write"]
+    assert result.reply == agent_engine.SAFE_REPLY
+    assert result.handover_failed is True
 
 
 def test_dry_run_result_reaches_the_model_as_a_real_result():
@@ -260,14 +354,27 @@ def test_dry_run_result_reaches_the_model_as_a_real_result():
     assert content == {"data": {"name": "Ann", "id": -1}}
 
 
-def test_history_is_capped_and_starts_with_a_user_message():
+def test_the_whole_history_is_kept_and_starts_with_a_user_message():
     history = [{"role": "assistant", "content": "Welcome!"}] + [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(60)
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"} for i in range(600)
     ]
     trimmed = trim_history(history)
-    assert len(trimmed) <= 50
-    assert trimmed[0]["role"] == "user"
-    assert trimmed[-1]["content"] == "m59"
+    assert len(trimmed) == 599
+    assert trimmed[0] == {"role": "user", "content": "m0"}
+    assert trimmed[-1] == {"role": "user", "content": "m598\n\n[Sent to the contact after this message: m599]"}
+
+
+def test_our_messages_after_the_contacts_last_one_become_a_note_on_it():
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "[Automatic message sent to the contact: Please complete the form]"},
+        {"role": "assistant", "content": "A second note"},
+    ]
+    assert trim_history(history) == [{
+        "role": "user",
+        "content": "hi\n\n[Sent to the contact after this message: [Automatic message sent to the contact: Please complete the form]]"
+                   "\n[Sent to the contact after this message: A second note]",
+    }]
 
 
 def test_refusal_hands_over():
