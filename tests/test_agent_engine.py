@@ -76,13 +76,6 @@ def response(stop_reason, *blocks):
     return SimpleNamespace(stop_reason=stop_reason, content=list(blocks))
 
 
-@pytest.fixture(autouse=True)
-def fresh_config_cache():
-    agent_engine.clear_config_cache()
-    yield
-    agent_engine.clear_config_cache()
-
-
 def kb_returning(chunks):
     async def kb_search(*_):
         return chunks
@@ -245,7 +238,6 @@ def test_the_context_names_the_business_and_never_invents_one():
     assert "Your name is Sage. You are the assistant of Tutoring Club Dubai." in llm.requests[0]["system"][1]["text"]
 
     nameless = {**CONFIG, "agent": {**CONFIG["agent"], "business_name": None}}
-    agent_engine.clear_config_cache()
     llm = FakeLlm([response("end_turn", text("Hi"))])
     run(llm, FakeApi(config=nameless))
     context = llm.requests[0]["system"][1]["text"]
@@ -843,3 +835,97 @@ def test_agent_api_shares_one_http_client_and_shutdown_closes_it():
     same, closed, fresh = asyncio.run(scenario())
 
     assert same and closed and fresh
+
+
+WELCOME_CONFIG = {**CONFIG, "agent": {**CONFIG["agent"], "id": 4}, "effective_tools": [*CONFIG["effective_tools"], "send_welcome_template"]}
+
+
+def offered_tools(llm):
+    return [tool["name"] for tool in llm.requests[0]["tools"]]
+
+
+def test_the_welcome_tool_is_offered_only_when_the_number_can_still_send_it():
+    for available, offered in [(False, False), (True, True)]:
+        llm = FakeLlm([response("end_turn", text("Hi"))])
+        run(llm, FakeApi(config=WELCOME_CONFIG), test_mode=False, welcome_available=available, conversation_id="conv-1")
+        assert ("send_welcome_template" in offered_tools(llm)) is offered
+
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi(config=CONFIG), test_mode=False, welcome_available=True, conversation_id="conv-1")
+    assert "send_welcome_template" not in offered_tools(llm)
+
+
+@pytest.mark.parametrize("sent", [True, False])
+def test_the_welcome_is_sent_by_whatsapp_api_and_logged_in_laravel(monkeypatch, sent):
+    calls = []
+
+    async def fake_send_welcome(tenant_domain, conversation_id, agent_id, agent_name):
+        calls.append((tenant_domain, conversation_id, agent_id, agent_name))
+        return (True, "Welcome to Tutoring Club!", None) if sent else (False, None, "This number has no welcome template")
+
+    monkeypatch.setattr(agent_engine.whatsapp_callback, "send_welcome", fake_send_welcome)
+    api = FakeApi(config=WELCOME_CONFIG, writes=[ApiResult(201 if sent else 422, {})])
+    llm = FakeLlm([response("tool_use", tool_use("send_welcome_template", {}, "w1")), response("end_turn", text("How can I help?"))])
+
+    run(llm, api, test_mode=False, welcome_available=True, conversation_id="conv-1", message_ref="msg-1")
+
+    assert calls == [("tutoring-club", "conv-1", 4, "Sage")]
+    log = [c for c in api.calls if c[0] == "write"]
+    assert log == [("write", "POST", "/welcome", "leads:write",
+                    {"sent": sent, "detail": None if sent else "This number has no welcome template"},
+                    "msg-1:send_welcome_template", False)]
+    tool_result = llm.requests[1]["messages"][-1]["content"][0]
+    assert ("Welcome to Tutoring Club!" in tool_result["content"]) is sent
+    assert tool_result.get("is_error", False) is (not sent)
+
+
+def test_the_test_chat_only_simulates_the_welcome(monkeypatch):
+    async def must_not_send(*_):
+        raise AssertionError("the test chat must not send")
+
+    monkeypatch.setattr(agent_engine.whatsapp_callback, "send_welcome", must_not_send)
+    api = FakeApi(config=WELCOME_CONFIG)
+    llm = FakeLlm([response("tool_use", tool_use("send_welcome_template", {}, "w1")), response("end_turn", text("Hi"))])
+
+    result = run(llm, api)
+
+    assert [c for c in api.calls if c[0] == "write"] == []
+    assert result.steps[-1]["simulated"] is True
+
+
+def test_each_round_marks_the_end_of_the_chat_for_the_model_cache():
+    llm = FakeLlm([response("tool_use", tool_use("get_item_info", {"item_id": 5}, "t1")), response("end_turn", text("Done"))])
+
+    run(llm, FakeApi())
+
+    first, second = (request["messages"] for request in llm.requests)
+    assert first[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert second[-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
+    # Only the latest block is marked; earlier turns go back unmarked, so the markers never pile up.
+    assert all("cache_control" not in block for message in second[:-1] for block in message["content"] if isinstance(block, dict))
+
+
+def test_usage_is_logged_per_model_call(capsys):
+    usage = SimpleNamespace(cache_read_input_tokens=9800, cache_creation_input_tokens=300, input_tokens=120, output_tokens=40)
+    llm = FakeLlm([SimpleNamespace(stop_reason="end_turn", content=[text("Hi")], usage=usage)])
+
+    run(llm, FakeApi())
+
+    assert "round 1 · cache read 9800 · cache write 300 · input 120 · output 40" in capsys.readouterr().out
+
+
+def test_the_load_test_model_creates_the_lead_then_replies(monkeypatch):
+    from app import fake_model
+
+    monkeypatch.setattr(agent_engine.settings, "agent_fake_model", True)
+    monkeypatch.setattr(fake_model.settings, "agent_fake_model_delay_seconds", 0)
+    api = FakeApi(writes=[ApiResult(201, {"data": {"id": 9}})])
+
+    result = asyncio.run(run_agent(AgentRunInput(
+        tenant_domain="tutoring-club", tenant_id=1, agent_key="sales-agent", contact_name="Avery",
+        messages=[{"role": "user", "content": "hi"}], contact_phone="+971501234567",
+    ), api=api, kb_search=kb_returning([])))
+
+    write = next(c for c in api.calls if c[0] == "write")
+    assert (write[2], write[4]["name"]) == ("/pipelines/enquiries/items", "Avery")
+    assert "load test reply" in result.reply

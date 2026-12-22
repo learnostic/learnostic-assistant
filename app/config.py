@@ -48,7 +48,6 @@ class Settings(BaseSettings):
     service_auth_jwt_audience: str = "mpa-internal-api"
 
     # Agent engine.
-    agent_config_cache_seconds: int = 60
     agent_max_tool_rounds: int = 8
     agent_max_tokens: int = 4096
     # Hard limit per run (engine 45 s < Laravel proxy 60 s < frontend 75 s); the last few seconds are kept for the hand-over flag.
@@ -59,10 +58,15 @@ class Settings(BaseSettings):
     whatsapp_api_url: str = ""
     whatsapp_internal_api_key: str = ""
 
-    # The FIFO queue whatsapp-api puts agent runs on; app.worker reads it.
-    aws_sqs_whatsapp_agent_runs_fifo_url: str = ""
-    # Runs worked on at once; FIFO still keeps each conversation's runs in order.
+    # whatsapp-api's Redis, where it marks chats waiting for Sage; app.worker claims them from it.
+    redis_url: str = ""
+    # Pollers, each answering one chat at a time.
     agent_worker_concurrency: int = 5
+    # Tries per chat before the run is reported as failed.
+    agent_worker_max_attempts: int = 5
+    # Load tests only: a scripted stand-in replaces Bedrock; never on in development or production.
+    agent_fake_model: bool = False
+    agent_fake_model_delay_seconds: float = 2.0
 
     class Config:
         env_file = ".env"
