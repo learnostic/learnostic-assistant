@@ -277,6 +277,7 @@ def _run_input(request: AgentRunRequest, test_mode: bool) -> AgentRunInput:
         branch_id=request.branch_id,
         test_mode=test_mode,
         message_ref=request.message_ref,
+        conversation_id=request.conversation_id,
     )
 
 

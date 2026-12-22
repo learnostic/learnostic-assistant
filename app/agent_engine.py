@@ -2,7 +2,6 @@
 
 import json
 import logging
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -12,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anthropic
 
+from app import whatsapp_callback
 from app.config import settings
 from app.mpa_client import AgentApi, ApiResult, MpaClientError
 
@@ -47,6 +47,10 @@ class AgentRunInput:
     test_mode: bool = False
     # The batch's last WhatsApp message id; it keeps a retried run's writes on the same Idempotency-Keys.
     message_ref: str | None = None
+    # whatsapp-api's conversation, where the welcome template is sent.
+    conversation_id: str | None = None
+    # The number has a welcome template and this contact hasn't had it yet.
+    welcome_available: bool = False
 
 
 @dataclass
@@ -89,6 +93,7 @@ _STR = {"type": "string"}
 _INT = {"type": "integer"}
 
 LOOK_UP_CONTACT = "look_up_contact"
+SEND_WELCOME_TEMPLATE = "send_welcome_template"
 
 # Model-facing tools; each maps to one tool key from Laravel's AgentToolRegistry and one internal route.
 TOOL_SPECS: list[ToolSpec] = [
@@ -107,6 +112,10 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("search_knowledge_base", "search_knowledge_base", "read", "search knowledge base", "knowledge_base",
              "Search the knowledge base. Answer factual questions only from what this returns.",
              {"query": _STR}, ["query"]),
+    ToolSpec(SEND_WELCOME_TEMPLATE, SEND_WELCOME_TEMPLATE, "write", "send welcome template", "tools",
+             "Send this WhatsApp number's welcome template to the contact, once, at the start of your first reply to a new contact. "
+             "The result shows the message they received.",
+             {}, [], "leads:write"),
     ToolSpec("add_comment", "add_comment", "write", "add comment", "tools",
              "Add a note to a CRM item for staff.", {"item_id": _INT, "body": _STR}, ["item_id", "body"], "leads:write"),
     ToolSpec("create_follow_up", "create_follow_up", "write", "create follow-up", "tools",
@@ -179,34 +188,15 @@ ENGINE_RULES = """# How your tools work
 - Always end with a message to the contact, even right after an action (for example, confirm what you did)."""
 
 
-# Small per-process cache so a conversation doesn't re-fetch the config on every message.
-_config_cache: dict[tuple[str, str], tuple[float, dict]] = {}
-_config_lock = threading.Lock()
-
-
+# Read on every run: Laravel serves it from its cache and clears that as soon as staff change a setting.
 async def load_agent_config(api: AgentApi) -> dict:
-    key = (api.tenant_domain, api.agent_key)
-    now = time.monotonic()
-    with _config_lock:
-        cached = _config_cache.get(key)
-        if cached and now - cached[0] < settings.agent_config_cache_seconds:
-            return cached[1]
-
     result = await api.read("/agent/config", "leads:read")
     if result.body.get("code") == AGENT_INACTIVE:
         raise AgentSwitchedOff(result.message)
     if not result.ok:
         raise EngineError(f"Couldn't load the agent's configuration: {result.message}")
 
-    config = result.body.get("data") or {}
-    with _config_lock:
-        _config_cache[key] = (now, config)
-    return config
-
-
-def clear_config_cache() -> None:
-    with _config_lock:
-        _config_cache.clear()
+    return result.body.get("data") or {}
 
 
 def tool_definitions(tools: list[ToolSpec], config: dict) -> list[dict]:
@@ -223,7 +213,7 @@ def tool_definitions(tools: list[ToolSpec], config: dict) -> list[dict]:
     return definitions
 
 
-def available_tools(config: dict) -> list[ToolSpec]:
+def available_tools(config: dict, welcome_available: bool = False) -> list[ToolSpec]:
     effective = set(config.get("effective_tools") or [])
     has_docs = bool(config.get("knowledge_base_doc_ids"))
     tools = []
@@ -231,6 +221,9 @@ def available_tools(config: dict) -> list[ToolSpec]:
         if spec.tool_key not in effective:
             continue
         if spec.name == "search_knowledge_base" and not has_docs:
+            continue
+        # Offered only when it can work, so the model never tries a welcome the number lacks or already sent.
+        if spec.name == SEND_WELCOME_TEMPLATE and not welcome_available:
             continue
         tools.append(spec)
     return tools
@@ -334,6 +327,8 @@ class _ToolRunner:
         try:
             if spec.name == "search_knowledge_base":
                 content, is_error = await self._search(args)
+            elif spec.name == SEND_WELCOME_TEMPLATE:
+                content, is_error = await self._send_welcome(spec)
             else:
                 content, is_error = await self._call_laravel(spec, args)
         except MpaClientError as exc:
@@ -348,6 +343,30 @@ class _ToolRunner:
         if not chunks:
             return json.dumps({"results": [], "note": "Nothing relevant in the knowledge base."}), False
         return json.dumps({"results": chunks}, ensure_ascii=False), False
+
+    async def _send_welcome(self, spec: ToolSpec) -> tuple[str, bool]:
+        """Sent by whatsapp-api, then reported to Laravel so the activity log shows it, sent or failed."""
+        if self.run.test_mode:
+            self._step("write", spec.tool_key, spec.label, spec.used_node, None, simulated=True)
+            return json.dumps({"data": {"sent": True, "note": "Test chat: the number's welcome template would be sent here."}}), False
+
+        agent = self.config.get("agent") or {}
+        sent, content, detail = await whatsapp_callback.send_welcome(
+            self.run.tenant_domain, self.run.conversation_id, agent.get("id"), agent.get("name"),
+        )
+        self.write_count += 1
+        try:
+            await self.api.write(
+                "POST", "/welcome", spec.scope, {"sent": sent, "detail": detail},
+                idempotency_key=f"{self.run.message_ref or self.batch_id}:{SEND_WELCOME_TEMPLATE}", dry_run=False,
+            )
+        except MpaClientError:
+            pass  # The log is best-effort; the welcome itself already went out or failed.
+        self._step("write", spec.tool_key, spec.label, spec.used_node, detail, simulated=False)
+
+        if sent:
+            return json.dumps({"data": {"sent": True, "message_sent": content}}, ensure_ascii=False), False
+        return json.dumps({"error": detail}), True
 
     def idempotency_key(self, spec: ToolSpec, args: dict) -> str:
         """message_ref + tool + target + its count in this run, so a retried run replays instead of repeating."""
@@ -629,6 +648,8 @@ async def run_agent(
     api = api or AgentApi(run.tenant_domain, run.agent_key, contact_phone=run.contact_phone)
     api.contact_phone = run.contact_phone
     api.deadline = work_deadline
+    if llm is None and settings.agent_fake_model:
+        from app.fake_model import fake_client as llm
     if llm is None:
         from app.llm import async_client as llm
     if kb_search is None:
@@ -660,7 +681,8 @@ async def run_agent(
     if not messages:
         raise EngineError("There's no message to reply to.")
 
-    tools = available_tools(config)
+    # The test chat shows the welcome as a simulated step.
+    tools = available_tools(config, welcome_available=run.welcome_available or run.test_mode)
     system = build_system(config, lookup, run)
 
     result = await _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
@@ -671,7 +693,7 @@ async def run_agent(
 
 async def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:
     asked_for_reply = False
-    for _ in range(settings.agent_max_tool_rounds):
+    for round_number in range(1, settings.agent_max_tool_rounds + 1):
         remaining = work_deadline - clock()
         if remaining < _MIN_MODEL_CALL_SECONDS:
             return await _hand_over(runner, api, deadline, "deadline")
@@ -682,7 +704,7 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
                 max_tokens=settings.agent_max_tokens,
                 system=system,
                 tools=tool_definitions(tools, runner.config),
-                messages=messages,
+                messages=_with_cache_marker(messages),
                 thinking={"type": "adaptive"},
                 timeout=remaining,
             )
@@ -693,6 +715,8 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
             logger.warning("Agent model call failed (tenant %s, status %s): %s",
                            runner.run.tenant_domain, getattr(exc, "status_code", None), exc)
             return await _hand_over(runner, api, deadline, "model_error")
+
+        _log_usage(runner.run.tenant_domain, round_number, response)
 
         if response.stop_reason == "refusal":
             return await _hand_over(runner, api, deadline, "refusal")
@@ -728,6 +752,32 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
 
     # Out of rounds: hand over rather than reply with a half-finished answer.
     return await _hand_over(runner, api, deadline, "max_rounds")
+
+
+def _with_cache_marker(messages: list[dict]) -> list[dict]:
+    """A copy whose last block is marked for the model's cache, so the next round reuses everything up to it."""
+    if not messages:
+        return messages
+    last = messages[-1]
+    blocks = [{"type": "text", "text": last["content"]}] if isinstance(last["content"], str) else list(last["content"])
+    if not blocks or not isinstance(blocks[-1], dict):
+        return messages
+    blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+    return [*messages[:-1], {**last, "content": blocks}]
+
+
+def _log_usage(tenant_domain: str, round_number: int, response) -> None:
+    """One line per model call: what came from the cache, what was saved to it, and what was read in full."""
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return
+    print(
+        f"[agent] model call · tenant {tenant_domain} · round {round_number} · "
+        f"cache read {getattr(usage, 'cache_read_input_tokens', 0) or 0} · "
+        f"cache write {getattr(usage, 'cache_creation_input_tokens', 0) or 0} · "
+        f"input {getattr(usage, 'input_tokens', 0) or 0} · output {getattr(usage, 'output_tokens', 0) or 0}",
+        flush=True,
+    )
 
 
 _REPLY_NUDGE = "Now write your reply to the contact."

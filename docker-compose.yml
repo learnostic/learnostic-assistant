@@ -57,7 +57,7 @@ services:
       qdrant:
         condition: service_started
 
-  # Same image as the API; reads WhatsApp agent runs from the SQS queue.
+  # Same image as the API; claims chats waiting for Sage from whatsapp-api's Redis (REDIS_URL).
   assistant-worker:
     build: .
     container_name: learnostic-assistant-worker
@@ -68,6 +68,9 @@ services:
       LEARNOSTIC_DB_REPLICA_ENDPOINT: assistant-db
       DB_PORT: 3306
       QDRANT_URL: http://qdrant:6333
+      # Load tests: AGENT_FAKE_MODEL=true AGENT_WORKER_CONCURRENCY=20 docker compose up -d assistant-worker
+      AGENT_FAKE_MODEL: ${AGENT_FAKE_MODEL:-false}
+      AGENT_WORKER_CONCURRENCY: ${AGENT_WORKER_CONCURRENCY:-5}
     volumes:
       - ~/.aws:/home/appuser/.aws:ro
     # The image's healthcheck probes the API port, which the worker doesn't open.
