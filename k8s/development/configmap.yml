@@ -17,8 +17,6 @@ data:
   # In-cluster Qdrant (qdrant-service.yml).
   QDRANT_URL: "http://qdrant:6333"
 
-  AWS_SQS_WHATSAPP_AGENT_RUNS_FIFO_URL: "https://sqs.eu-west-1.amazonaws.com/707650680563/whatsapp-agent-runs-development.fifo"
-
   # whatsapp-api dev, in-cluster (its service listens on 80).
   WHATSAPP_API_URL: "http://whatsapp-api-development.whatsapp-api-development.svc.cluster.local"
 
