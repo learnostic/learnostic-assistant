@@ -17,7 +17,5 @@ data:
   # In-cluster Qdrant (qdrant-service.yml).
   QDRANT_URL: "http://qdrant:6333"
 
-  AWS_SQS_WHATSAPP_AGENT_RUNS_FIFO_URL: "https://sqs.eu-west-1.amazonaws.com/707650680563/whatsapp-agent-runs-development.fifo"
-
   LANGFUSE_PUBLIC_KEY: pk-lf-c6f27495-1e36-49c5-8032-d6797dd10143
   LANGFUSE_BASE_URL: http://k8s-langfuse-langfuse-373f325c40-3dfc67745ff075fc.elb.eu-west-1.amazonaws.com
