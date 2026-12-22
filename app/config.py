@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection_name: str = "knowledge_base"
 
-    # Shared x-internal-api-key secret, both directions; must equal mpa-app's MESSAGING_INTERNAL_API_KEY.
+    # Shared x-internal-api-key secret, both directions; must equal mpa-app's INTERNAL_API_KEY.
     laravel_internal_api_key: str = ""
     # Overrides the per-APP_ENV default in mpa_client._base_url() when set.
     laravel_internal_base_url: str = ""
