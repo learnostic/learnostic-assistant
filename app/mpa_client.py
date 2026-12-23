@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import httpx
 
 from app.config import settings
-from app.service_auth import service_auth_headers
 
 _TIMEOUT_SECONDS = 15.0
 _STATUS_ATTEMPTS = 3
@@ -122,26 +121,30 @@ class AgentApi:
     def url(self, path: str) -> str:
         return f"{_base_url()}/internal/v1/t/{self.tenant_domain}{path}"
 
-    async def read(self, path: str, scope: str, params: dict | None = None) -> ApiResult:
-        return await self._send("GET", path, scope, params=params)
+    async def read(self, path: str, params: dict | None = None) -> ApiResult:
+        return await self._send("GET", path, params=params)
 
-    async def write(self, method: str, path: str, scope: str, body: dict, idempotency_key: str, dry_run: bool) -> ApiResult:
+    async def write(self, method: str, path: str, body: dict, idempotency_key: str, dry_run: bool) -> ApiResult:
         headers = {"Idempotency-Key": idempotency_key}
         if dry_run:
             headers["X-Dry-Run"] = "1"
-        return await self._send(method, path, scope, json_body=body, extra_headers=headers)
+        return await self._send(method, path, json_body=body, extra_headers=headers)
 
     async def _send(
         self,
         method: str,
         path: str,
-        scope: str,
         *,
         params: dict | None = None,
         json_body: dict | None = None,
         extra_headers: dict | None = None,
     ) -> ApiResult:
-        headers = service_auth_headers([scope], agent_key=self.agent_key)
+        # Laravel's internal routes check this key, then resolve the agent from X-Service-Agent-Key.
+        headers = {
+            "x-internal-api-key": settings.laravel_internal_api_key,
+            "Accept": "application/json",
+            "X-Service-Agent-Key": self.agent_key,
+        }
         if self.contact_phone:
             headers[self.CONTACT_HEADER] = self.contact_phone
         headers.update(extra_headers or {})

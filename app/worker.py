@@ -171,7 +171,7 @@ async def flag_give_up(job: AgentJob, run: RunDetails) -> bool:
     api = AgentApi(job.tenant_domain, run.agent_key, contact_phone=run.contact_phone)
     try:
         result = await api.write(
-            "POST", "/attention", "leads:write", {"reason_code": "agent_failed", "reason": _GIVE_UP_REASON},
+            "POST", "/attention", {"reason_code": "agent_failed", "reason": _GIVE_UP_REASON},
             idempotency_key=f"{run.message_ref}:give-up", dry_run=False,
         )
     except MpaClientError as exc:

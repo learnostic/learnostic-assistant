@@ -42,11 +42,6 @@ class Settings(BaseSettings):
     # Overrides the per-APP_ENV default in mpa_client._base_url() when set.
     laravel_internal_base_url: str = ""
 
-    # Service JWT for mpa-app's /internal/v1 routes; must match mpa-app's SERVICE_AUTH_* settings.
-    service_auth_client_id: str = "learnostic-assistant"
-    service_auth_jwt_secret: str = ""
-    service_auth_jwt_audience: str = "mpa-internal-api"
-
     # Agent engine.
     agent_max_tool_rounds: int = 8
     agent_max_tokens: int = 4096
