@@ -118,8 +118,8 @@ class FakeAgentApi:
     def __init__(self, tenant_domain, agent_key, contact_phone=None):
         self.args = (tenant_domain, agent_key, contact_phone)
 
-    async def write(self, method, path, scope, body, idempotency_key, dry_run):
-        FakeAgentApi.calls.append((self.args, method, path, scope, body["reason_code"], idempotency_key, dry_run))
+    async def write(self, method, path, body, idempotency_key, dry_run):
+        FakeAgentApi.calls.append((self.args, method, path, body["reason_code"], idempotency_key, dry_run))
         return type("Result", (), {"ok": True, "message": ""})()
 
 
@@ -129,7 +129,7 @@ def test_the_give_up_flag_goes_on_the_contact_as_agent_failed(monkeypatch):
 
     assert asyncio.run(worker.flag_give_up(JOB, worker.RunDetails.model_validate(RUN))) is True
     assert FakeAgentApi.calls == [(("tutoringclub", "sales-agent", "+971501234567"), "POST", "/attention",
-                                   "leads:write", "agent_failed", "msg-1:give-up", False)]
+                                   "agent_failed", "msg-1:give-up", False)]
     assert asyncio.run(worker.flag_give_up(JOB, worker.RunDetails.model_validate({**RUN, "contactPhone": None}))) is False
 
 

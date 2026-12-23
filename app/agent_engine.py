@@ -74,7 +74,6 @@ class ToolSpec:
     description: str
     properties: dict
     required: list[str] = field(default_factory=list)
-    scope: str = "leads:read"
 
     def definition(self) -> dict:
         return {
@@ -108,57 +107,57 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("get_parent_info", "get_parent_info", "read", "read parent", "tools",
              "Read a parent's contact details and linked students.", {"parent_id": _INT}, ["parent_id"]),
     ToolSpec("get_branches", "get_branches", "read", "read branches", "tools",
-             "List the branches with location and opening hours.", {}, [], scope="branches:read"),
+             "List the branches with location and opening hours.", {}, []),
     ToolSpec("search_knowledge_base", "search_knowledge_base", "read", "search knowledge base", "knowledge_base",
              "Search the knowledge base. Answer factual questions only from what this returns.",
              {"query": _STR}, ["query"]),
     ToolSpec(SEND_WELCOME_TEMPLATE, SEND_WELCOME_TEMPLATE, "write", "send welcome template", "tools",
              "Send this WhatsApp number's welcome template to the contact, once, at the start of your first reply to a new contact. "
              "The result shows the message they received.",
-             {}, [], "leads:write"),
+             {}, []),
     ToolSpec("add_comment", "add_comment", "write", "add comment", "tools",
-             "Add a note to a CRM item for staff.", {"item_id": _INT, "body": _STR}, ["item_id", "body"], "leads:write"),
+             "Add a note to a CRM item for staff.", {"item_id": _INT, "body": _STR}, ["item_id", "body"]),
     ToolSpec("create_follow_up", "create_follow_up", "write", "create follow-up", "tools",
              "Schedule a staff follow-up on a CRM item. due_date as 'YYYY-MM-DD HH:MM'. type is an optional follow-up type slug.",
-             {"item_id": _INT, "note": _STR, "due_date": _STR, "type": _STR}, ["item_id", "note", "due_date"], "leads:write"),
+             {"item_id": _INT, "note": _STR, "due_date": _STR, "type": _STR}, ["item_id", "note", "due_date"]),
     ToolSpec("flag_attention_needed", "flag_attention_needed", "write", "flag for attention", "tools",
              "Ask staff to look at this contact: a reason_code and a short reason. Give item_id when you know which item it's about; "
              "leave it out when it's unclear, and it goes on the contact's most recent open item.",
-             {"item_id": _INT, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"], "leads:write"),
+             {"item_id": _INT, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"]),
     ToolSpec("create_item", "create_or_update_item", "write", "create item", "pipelines",
              "Create a CRM item in a pipeline (by slug) for this conversation's contact; their phone is added automatically. "
              "Omit stage to use the pipeline's starting stage. Setting type_id also needs the set item type tool.",
              {"pipeline": _STR, "name": _STR, "email": _STR, "branch_id": _INT, "stage": _STR,
               "type_id": _INT, "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]},
               "profile_id": _INT, "source": _STR},
-             ["pipeline", "name"], "leads:write"),
+             ["pipeline", "name"]),
     ToolSpec("update_item", "create_or_update_item", "write", "update item", "pipelines",
              "Update fields on an existing CRM item (not its stage or type).",
              {"pipeline": _STR, "item_id": _INT, "name": _STR, "email": _STR, "branch_id": _INT,
               "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]}, "profile_id": _INT},
-             ["pipeline", "item_id"], "leads:write"),
+             ["pipeline", "item_id"]),
     ToolSpec("move_stage", "move_stage_or_pipeline", "write", "move stage", "pipelines",
              "Move a CRM item to another stage (slug) of the same pipeline.",
-             {"pipeline": _STR, "item_id": _INT, "stage": _STR, "note": _STR}, ["pipeline", "item_id", "stage"], "leads:write"),
+             {"pipeline": _STR, "item_id": _INT, "stage": _STR, "note": _STR}, ["pipeline", "item_id", "stage"]),
     ToolSpec("set_item_type", "set_item_type", "write", "set item type", "pipelines",
              "Set a CRM item's type (id from the pipeline's types).",
-             {"pipeline": _STR, "item_id": _INT, "type_id": _INT}, ["pipeline", "item_id", "type_id"], "leads:write"),
+             {"pipeline": _STR, "item_id": _INT, "type_id": _INT}, ["pipeline", "item_id", "type_id"]),
     ToolSpec("create_student", "create_or_update_profile", "write", "create student profile", "tools",
              "Create a student profile for this request's item (item_id; create or choose the item first). "
              "status is usually 'prospective' for a new enquiry.",
              {"item_id": _INT, "first_name": _STR, "last_name": _STR, "status": {"type": "string", "enum": ["prospective", "active", "inactive", "pause"]},
               "branch_id": _INT, "phone_number": _STR, "email": _STR, "school": _STR, "dob": _STR},
-             ["item_id", "first_name", "last_name", "status", "branch_id"], "students:write"),
+             ["item_id", "first_name", "last_name", "status", "branch_id"]),
     ToolSpec("create_parent", "create_or_update_profile", "write", "create parent profile", "tools",
              "Create a parent profile for this request's item (item_id; create or choose the item first), "
              "optionally linked to a student (relationship id required when linked).",
              {"item_id": _INT, "student_id": _INT, "first_name": _STR, "last_name": _STR, "relationship": _INT, "phone_number": _STR, "email": _STR},
-             ["item_id", "first_name", "last_name"], "parents:write"),
+             ["item_id", "first_name", "last_name"]),
     ToolSpec("book_assessment", "book_assessment", "write", "book assessment", "tools",
              "Book an assessment for a student at a branch, for this request's item (item_id; create or choose the item first). "
              "start_time as 'YYYY-MM-DD HH:MM:SS' in the branch's local time.",
              {"item_id": _INT, "student_id": _INT, "branch_id": _INT, "start_time": _STR, "time_zone": _STR},
-             ["item_id", "student_id", "branch_id", "start_time"], "assessments:write"),
+             ["item_id", "student_id", "branch_id", "start_time"]),
 ]
 TOOLS_BY_NAME = {spec.name: spec for spec in TOOL_SPECS}
 
@@ -190,7 +189,7 @@ ENGINE_RULES = """# How your tools work
 
 # Read on every run: Laravel serves it from its cache and clears that as soon as staff change a setting.
 async def load_agent_config(api: AgentApi) -> dict:
-    result = await api.read("/agent/config", "leads:read")
+    result = await api.read("/agent/config")
     if result.body.get("code") == AGENT_INACTIVE:
         raise AgentSwitchedOff(result.message)
     if not result.ok:
@@ -357,7 +356,7 @@ class _ToolRunner:
         self.write_count += 1
         try:
             await self.api.write(
-                "POST", "/welcome", spec.scope, {"sent": sent, "detail": detail},
+                "POST", "/welcome", {"sent": sent, "detail": detail},
                 idempotency_key=f"{self.run.message_ref or self.batch_id}:{SEND_WELCOME_TEMPLATE}", dry_run=False,
             )
         except MpaClientError:
@@ -387,14 +386,14 @@ class _ToolRunner:
         method, path, payload = self._route(spec, args)
 
         if spec.kind == "read":
-            result = await self.api.read(path, spec.scope, params=payload or None)
+            result = await self.api.read(path, params=payload or None)
             self._step("read", spec.tool_key, spec.label, spec.used_node, self._detail(spec, args, result), simulated=False)
             self._remember_item(item_id, result)
             return self._result_content(result), not result.ok
 
         self.write_count += 1
         result = await self.api.write(
-            method, path, spec.scope, payload,
+            method, path, payload,
             idempotency_key=self.idempotency_key(spec, args),
             dry_run=self.run.test_mode,
         )
@@ -670,7 +669,7 @@ async def run_agent(
     lookup = None
     if run.contact_phone and LOOK_UP_CONTACT in (config.get("effective_tools") or []):
         try:
-            result = await api.read("/contacts/lookup", "leads:read")
+            result = await api.read("/contacts/lookup")
             lookup = result.body.get("data") if result.ok else {"error": result.message}
         except MpaClientError as exc:
             lookup = {"error": str(exc)}

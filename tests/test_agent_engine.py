@@ -36,16 +36,16 @@ class FakeApi:
         self.lookup = lookup or {"found": False, "students": [], "parents": [], "items": []}
         self.calls = []
 
-    async def read(self, path, scope, params=None):
-        self.calls.append(("read", path, scope, params))
+    async def read(self, path, params=None):
+        self.calls.append(("read", path, params))
         if path == "/agent/config":
             return ApiResult(200, {"data": self.config})
         if path == "/contacts/lookup":
             return ApiResult(200, {"data": self.lookup})
         return ApiResult(200, {"data": {"id": 7}})
 
-    async def write(self, method, path, scope, body, idempotency_key, dry_run):
-        self.calls.append(("write", method, path, scope, body, idempotency_key, dry_run))
+    async def write(self, method, path, body, idempotency_key, dry_run):
+        self.calls.append(("write", method, path, body, idempotency_key, dry_run))
         if self.writes_responses:
             return self.writes_responses.pop(0)
         return ApiResult(200, {"dry_run": True, "would": {"action": "x", "pipeline": "leads", "stage": "New", "result": {"name": "Ann"}}})
@@ -104,8 +104,8 @@ def test_test_mode_writes_are_dry_runs_with_one_idempotency_key_each():
     run(llm, api)
 
     writes = [c for c in api.calls if c[0] == "write"]
-    assert [w[6] for w in writes] == [True, True]
-    keys = [w[5] for w in writes]
+    assert [w[5] for w in writes] == [True, True]
+    keys = [w[4] for w in writes]
     batch = keys[0].split(":")[0]
     assert keys == [f"{batch}:1", f"{batch}:2"]
     assert all(c[0] != "write" for c in api.calls if c[1] == "/items/5")
@@ -117,7 +117,7 @@ def test_live_mode_writes_are_not_dry_runs():
 
     result = run(llm, api, test_mode=False)
 
-    assert [c[6] for c in api.calls if c[0] == "write"] == [False]
+    assert [c[5] for c in api.calls if c[0] == "write"] == [False]
     assert result.steps[-1]["simulated"] is False
 
 
@@ -134,14 +134,14 @@ def test_tool_mapping_to_laravel_routes():
 
     run(llm, api, contact_phone="+971501234567", branch_id=2)
 
-    writes = {c[2]: (c[1], c[3], c[4]) for c in api.calls if c[0] == "write"}
+    writes = {c[2]: (c[1], c[3]) for c in api.calls if c[0] == "write"}
     assert writes["/pipelines/leads/items"] == (
-        "POST", "leads:write",
+        "POST",
         {"name": "Ann", "type_id": 3, "status": "contacted", "branch_id": 2},
     )
     patches = [c for c in api.calls if c[0] == "write" and c[1] == "PATCH"]
-    assert [p[4] for p in patches] == [{"status": "won", "note": "Enrolled"}, {"type_id": 4}]
-    assert writes["/items/5/attention"] == ("POST", "leads:write", {"reason": "Upset parent"})
+    assert [p[3] for p in patches] == [{"status": "won", "note": "Enrolled"}, {"type_id": 4}]
+    assert writes["/items/5/attention"] == ("POST", {"reason": "Upset parent"})
 
 
 def test_only_effective_tools_are_offered_and_kb_needs_documents():
@@ -279,8 +279,8 @@ def test_a_switched_off_whatsapp_declines_live_runs_before_the_model(modules):
 
 def test_an_inactive_agent_is_declined_like_a_switched_off_one():
     class InactiveApi(FakeApi):
-        async def read(self, path, scope, params=None):
-            self.calls.append(("read", path, scope, params))
+        async def read(self, path, params=None):
+            self.calls.append(("read", path, params))
             return ApiResult(403, {"message": "Sage is inactive, so it can't act.", "code": "agent_inactive"})
 
     with pytest.raises(AgentSwitchedOff, match="Sage is inactive"):
@@ -289,7 +289,7 @@ def test_an_inactive_agent_is_declined_like_a_switched_off_one():
 
 def test_other_config_failures_stay_engine_errors():
     class DownApi(FakeApi):
-        async def read(self, path, scope, params=None):
+        async def read(self, path, params=None):
             return ApiResult(500, {"message": "Server error"})
 
     with pytest.raises(agent_engine.EngineError):
@@ -451,7 +451,7 @@ def test_hand_over_flags_the_known_item():
     result = run(SlowLlm(), api, contact_phone="+971501234567")
 
     flags = [c for c in api.calls if c[0] == "write" and c[2] == "/items/41/attention"]
-    assert len(flags) == 1 and flags[0][6] is True
+    assert len(flags) == 1 and flags[0][5] is True
     assert result.timed_out is True
     assert [s["tool"] for s in result.steps] == ["look_up_contact", "flag_attention_needed", "deadline"]
 
@@ -466,7 +466,7 @@ def test_each_model_call_gets_a_timeout_inside_the_deadline():
     assert 0 < llm.requests[0]["timeout"] <= 40.0
 
 
-def test_laravel_calls_send_the_contact_header_and_fit_the_deadline(monkeypatch):
+def test_laravel_calls_send_the_internal_key_and_contact_headers_and_fit_the_deadline(monkeypatch):
     from app import mpa_client
 
     sent = []
@@ -477,18 +477,21 @@ def test_laravel_calls_send_the_contact_header_and_fit_the_deadline(monkeypatch)
             return httpx.Response(200, json={"data": {}})
 
     monkeypatch.setattr(mpa_client.time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(mpa_client.settings, "laravel_internal_api_key", "internal-test-key")
     api = mpa_client.AgentApi("tutoring-club", "sales-agent", http=Http(), contact_phone="+971501234567", deadline=103.0)
 
-    asyncio.run(api.read("/branches", "branches:read"))
-    asyncio.run(api.write("POST", "/items/5/comments", "leads:write", {"body": "x"}, idempotency_key="b:1", dry_run=True))
+    asyncio.run(api.read("/branches"))
+    asyncio.run(api.write("POST", "/items/5/comments", {"body": "x"}, idempotency_key="b:1", dry_run=True))
 
     assert [kw["headers"]["X-Agent-Contact-Phone"] for kw in sent] == ["+971501234567", "+971501234567"]
+    assert [(kw["headers"]["x-internal-api-key"], kw["headers"]["X-Service-Agent-Key"]) for kw in sent] == [("internal-test-key", "sales-agent")] * 2
+    assert all("Authorization" not in kw["headers"] for kw in sent)
     assert [kw["timeout"] for kw in sent] == [3.0, 3.0]
     assert sent[1]["headers"]["X-Dry-Run"] == "1"
 
     api.deadline = 99.0
     with pytest.raises(mpa_client.DeadlineExceeded):
-        asyncio.run(api.read("/branches", "branches:read"))
+        asyncio.run(api.read("/branches"))
 
 
 def test_tools_never_take_a_phone_from_the_model():
@@ -528,9 +531,9 @@ class FailingLookupApi(FakeApi):
         super().__init__()
         self.failure = failure
 
-    async def read(self, path, scope, params=None):
+    async def read(self, path, params=None):
         if path != "/contacts/lookup":
-            return await super().read(path, scope, params)
+            return await super().read(path, params)
         if isinstance(self.failure, Exception):
             raise self.failure
         return self.failure
@@ -556,7 +559,7 @@ def test_flag_without_an_item_is_contact_level():
     run(llm, api, contact_phone="+971501234567")
 
     writes = [c for c in api.calls if c[0] == "write"]
-    assert writes[0][1:5] == ("POST", "/attention", "leads:write", {"reason": "Unclear which item"})
+    assert writes[0][1:4] == ("POST", "/attention", {"reason": "Unclear which item"})
     assert "item_id" not in TOOLS_BY_NAME["flag_attention_needed"].definition()["input_schema"]["required"]
 
 
@@ -625,7 +628,7 @@ def test_engine_hand_over_uses_agent_failed():
     run(_timing_out_llm(), api, contact_phone="+971501234567", test_mode=False, message_ref="msg-9")
 
     flag = next(c for c in api.calls if c[0] == "write" and c[2] == "/items/41/attention")
-    assert flag[4]["reason_code"] == "agent_failed"
+    assert flag[3]["reason_code"] == "agent_failed"
 
 
 @pytest.mark.parametrize("tool", ["create_student", "create_parent", "book_assessment"])
@@ -642,7 +645,7 @@ def test_item_first_action_passes_the_item():
     run(llm, api, contact_phone="+971501234567", test_mode=False, message_ref="m")
 
     create = next(c for c in api.calls if c[0] == "write" and c[2] == "/students")
-    assert create[4]["item_id"] == 41
+    assert create[3]["item_id"] == 41
 
 
 PHONE = "+971501234567"
@@ -674,7 +677,7 @@ def test_empty_answer_twice_hands_over_as_agent_failed():
     result = run(FakeLlm([response("end_turn"), response("end_turn")]), api, contact_phone=PHONE)
 
     assert result.reply == agent_engine.SAFE_REPLY
-    assert [(f[2], f[4]["reason_code"]) for f in _flags(api)] == [("/attention", "agent_failed")]
+    assert [(f[2], f[3]["reason_code"]) for f in _flags(api)] == [("/attention", "agent_failed")]
     assert result.steps[-1]["tool"] == "no_reply"
 
 
@@ -696,7 +699,7 @@ def test_refusal_flags_staff():
     result = run(FakeLlm([response("refusal")]), api, contact_phone=PHONE)
 
     assert result.reply == agent_engine.SAFE_REPLY
-    assert [f[4]["reason_code"] for f in _flags(api)] == ["agent_failed"]
+    assert [f[3]["reason_code"] for f in _flags(api)] == ["agent_failed"]
 
 
 class RefusingApi(FakeApi):
@@ -706,17 +709,17 @@ class RefusingApi(FakeApi):
         super().__init__(**kwargs)
         self.refuse_flags = refuse_flags
 
-    async def read(self, path, scope, params=None):
+    async def read(self, path, params=None):
         if path == "/items/99":
-            self.calls.append(("read", path, scope, params))
+            self.calls.append(("read", path, params))
             return ApiResult(404, {"message": "Not found."})
-        return await super().read(path, scope, params)
+        return await super().read(path, params)
 
-    async def write(self, method, path, scope, body, idempotency_key, dry_run):
+    async def write(self, method, path, body, idempotency_key, dry_run):
         if path in self.refuse_flags:
-            self.calls.append(("write", method, path, scope, body, idempotency_key, dry_run))
+            self.calls.append(("write", method, path, body, idempotency_key, dry_run))
             return ApiResult(500, {"message": "Server Error"})
-        return await super().write(method, path, scope, body, idempotency_key, dry_run)
+        return await super().write(method, path, body, idempotency_key, dry_run)
 
 
 def test_a_refused_item_is_never_the_hand_over_target():
@@ -758,7 +761,7 @@ def test_hand_over_reports_when_no_flag_could_be_made():
 def _live_keys(llm_script):
     api = FakeApi()
     run(FakeLlm(llm_script), api, contact_phone=PHONE, test_mode=False, message_ref="wamid.7")
-    return [c[5] for c in api.calls if c[0] == "write"]
+    return [c[4] for c in api.calls if c[0] == "write"]
 
 
 def test_a_retried_run_reuses_the_same_idempotency_keys():
@@ -871,7 +874,7 @@ def test_the_welcome_is_sent_by_whatsapp_api_and_logged_in_laravel(monkeypatch, 
 
     assert calls == [("tutoring-club", "conv-1", 4, "Sage")]
     log = [c for c in api.calls if c[0] == "write"]
-    assert log == [("write", "POST", "/welcome", "leads:write",
+    assert log == [("write", "POST", "/welcome",
                     {"sent": sent, "detail": None if sent else "This number has no welcome template"},
                     "msg-1:send_welcome_template", False)]
     tool_result = llm.requests[1]["messages"][-1]["content"][0]
@@ -927,5 +930,5 @@ def test_the_load_test_model_creates_the_lead_then_replies(monkeypatch):
     ), api=api, kb_search=kb_returning([])))
 
     write = next(c for c in api.calls if c[0] == "write")
-    assert (write[2], write[4]["name"]) == ("/pipelines/enquiries/items", "Avery")
+    assert (write[2], write[3]["name"]) == ("/pipelines/enquiries/items", "Avery")
     assert "load test reply" in result.reply
