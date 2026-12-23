@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     agent_worker_concurrency: int = 5
     # Tries per chat before the run is reported as failed.
     agent_worker_max_attempts: int = 5
+    # Seconds a chat must be quiet before Sage replies, so back-to-back messages get one answer; 0 replies at once.
+    agent_quiet_seconds: float = 0
     # Load tests only: a scripted stand-in replaces Bedrock; never on in development or production.
     agent_fake_model: bool = False
     agent_fake_model_delay_seconds: float = 2.0
