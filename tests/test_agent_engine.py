@@ -233,7 +233,7 @@ def test_lookup_runs_in_code_before_the_model_and_sets_the_scenario():
     assert "Scenario: existing contact" in system[1]["text"]
 
 
-def test_the_context_names_the_business_and_never_invents_one():
+def test_the_context_adds_a_business_name_only_when_one_is_sent():
     llm = FakeLlm([response("end_turn", text("Hi"))])
     run(llm, FakeApi())
     assert "Your name is Sage. You are the assistant of Tutoring Club Dubai." in llm.requests[0]["system"][1]["text"]
@@ -242,7 +242,7 @@ def test_the_context_names_the_business_and_never_invents_one():
     llm = FakeLlm([response("end_turn", text("Hi"))])
     run(llm, FakeApi(config=nameless))
     context = llm.requests[0]["system"][1]["text"]
-    assert "Your name is Sage. The center's name isn't known, so call it the center." in context
+    assert "Your name is Sage.\n" in context and "assistant of" not in context and "isn't known" not in context
 
 
 def test_the_context_carries_the_contacts_whatsapp_name():

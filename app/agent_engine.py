@@ -269,10 +269,8 @@ def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: dat
         contact = {"phone_number": None, "lookup": None}
         scenario = "new contact (no phone number is known in this chat)"
 
-    # Without a name, the model says "the center" rather than invent one.
-    identity = f"Your name is {agent.get('name') or 'the assistant'}. " + (
-        f"You are the assistant of {business}." if business else "The center's name isn't known, so call it the center."
-    )
+    # The center's name comes from the prompt; a business_name in the config is still added when one is sent.
+    identity = f"Your name is {agent.get('name') or 'the assistant'}." + (f" You are the assistant of {business}." if business else "")
     if run.contact_name and run.contact_name.strip():
         contact = {**contact, "whatsapp_name": run.contact_name.strip()}
     dynamic = (
