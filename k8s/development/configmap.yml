@@ -14,6 +14,9 @@ data:
   LEARNOSTIC_DB_REPLICA_ENDPOINT: "myprivateacademy-chatbot-replica.crv8gi2ttjrb.eu-west-1.rds.amazonaws.com"
   BEDROCK_MODEL_ID: anthropic.claude-sonnet-5
 
+  # Where mpa-app stores uploaded knowledge base PDFs (same as its MPA_CUSTOMER_BUCKET).
+  MPA_CUSTOMER_BUCKET: "mpa-customers-development"
+
   # In-cluster Qdrant (qdrant-service.yml).
   QDRANT_URL: "http://qdrant:6333"
 
