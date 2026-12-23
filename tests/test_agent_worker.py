@@ -229,7 +229,9 @@ async def now_ms(client) -> int:
     return seconds * 1000 + micros // 1000
 
 
-def test_only_chats_quiet_for_20_seconds_are_claimed_and_locked():
+def test_only_chats_quiet_long_enough_are_claimed_and_locked(monkeypatch):
+    monkeypatch.setattr(worker.settings, "agent_quiet_seconds", 20)
+
     async def body(client, queue):
         now = await now_ms(client)
         await client.zadd(worker.WAITING_KEY, {"t:quiet": now - 25_000, "t:typing": now - 5_000})
@@ -239,6 +241,16 @@ def test_only_chats_quiet_for_20_seconds_are_claimed_and_locked():
         assert await client.get("{sage}:lock:t:quiet") == b"w1"
         assert 0 < await client.ttl("{sage}:lock:t:quiet") <= 90
         assert await queue.claim("w2") is None
+
+    redis_test(body)
+
+
+def test_with_no_quiet_window_a_new_message_is_claimed_at_once(monkeypatch):
+    monkeypatch.setattr(worker.settings, "agent_quiet_seconds", 0)
+
+    async def body(client, queue):
+        await client.zadd(worker.WAITING_KEY, {"t:just-now": await now_ms(client)})
+        assert (await queue.claim("w1")).member == "t:just-now"
 
     redis_test(body)
 

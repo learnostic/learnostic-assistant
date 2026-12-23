@@ -18,7 +18,6 @@ from app.mpa_client import AgentApi, MpaClientError, close_shared_http, shared_h
 _HISTORY_TIMEOUT_SECONDS = 15.0
 # Shared with whatsapp-api; the {sage} hash tag keeps every agent key in one cluster slot.
 WAITING_KEY = "{sage}:active_convos"
-_QUIET_MS = 20_000
 # Longer than a slow run (history 15 s + engine 45 s); renewed before the reply call, which can take 60 s.
 _LOCK_SECONDS = 90
 _POLL_SECONDS = 2.5
@@ -29,7 +28,7 @@ _ATTEMPTS_TTL_SECONDS = 3600
 _RETRY_FIRST_SECONDS = 10
 _RETRY_MAX_SECONDS = 120
 
-# First chat quiet for 20 s with no lock and no backoff; locks it and returns id, score, failed tries so far.
+# First chat quiet for AGENT_QUIET_SECONDS with no lock and no backoff; locks it and returns id, score, failed tries so far.
 _CLAIM_LUA = """
 local t = redis.call('TIME')
 local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -126,7 +125,7 @@ class AgentQueue:
         self._retry = client.register_script(_RETRY_LUA)
 
     async def claim(self, worker_id: str) -> Claim | None:
-        found = await self._claim(keys=[WAITING_KEY], args=[_QUIET_MS, worker_id, _LOCK_SECONDS, _CLAIM_SCAN])
+        found = await self._claim(keys=[WAITING_KEY], args=[int(settings.agent_quiet_seconds * 1000), worker_id, _LOCK_SECONDS, _CLAIM_SCAN])
         if not found:
             return None
         member, score, attempts = (v.decode() if isinstance(v, bytes) else str(v) for v in found)
