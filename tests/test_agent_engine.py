@@ -17,7 +17,7 @@ CONFIG = {
     "agent": {"name": "Sage", "business_name": "Tutoring Club Dubai", "core_prompt": "You are Sage.", "core_guardrails": "Be kind."},
     "effective_tools": [
         "look_up_contact", "flag_attention_needed", "get_item_info", "search_knowledge_base",
-        "create_or_update_item", "move_stage_or_pipeline", "set_item_type", "add_comment",
+        "create_or_update_item", "move_stage_or_pipeline", "add_comment",
     ],
     "knowledge_base_doc_ids": ["doc-1", "doc-2"],
     "fallback_pipeline": {"slug": "enquiries", "name": "Enquiries"},
@@ -125,9 +125,9 @@ def test_tool_mapping_to_laravel_routes():
     api = FakeApi()
     llm = FakeLlm([
         response("tool_use",
-                 tool_use("create_item", {"pipeline": "leads", "name": "Ann", "stage": "contacted", "type_id": 3}, "a"),
+                 tool_use("create_item", {"pipeline": "leads", "name": "Ann", "stage": "contacted", "type_id": 3, "source": "instagram"}, "a"),
                  tool_use("move_stage", {"pipeline": "leads", "item_id": 5, "stage": "won", "note": "Enrolled"}, "b"),
-                 tool_use("set_item_type", {"pipeline": "leads", "item_id": 5, "type_id": 4}, "c"),
+                 tool_use("update_item", {"pipeline": "leads", "item_id": 5, "type_id": 4}, "c"),
                  tool_use("flag_attention_needed", {"item_id": 5, "reason": "Upset parent"}, "d")),
         response("end_turn", text("ok")),
     ])
@@ -135,9 +135,10 @@ def test_tool_mapping_to_laravel_routes():
     run(llm, api, contact_phone="+971501234567", branch_id=2)
 
     writes = {c[2]: (c[1], c[3]) for c in api.calls if c[0] == "write"}
+    # The source is always WhatsApp, whatever the model sends.
     assert writes["/pipelines/leads/items"] == (
         "POST",
-        {"name": "Ann", "type_id": 3, "status": "contacted", "branch_id": 2},
+        {"name": "Ann", "type_id": 3, "source": "whatsapp", "status": "contacted", "branch_id": 2},
     )
     patches = [c for c in api.calls if c[0] == "write" and c[1] == "PATCH"]
     assert [p[3] for p in patches] == [{"status": "won", "note": "Enrolled"}, {"type_id": 4}]

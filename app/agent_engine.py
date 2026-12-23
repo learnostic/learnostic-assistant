@@ -126,22 +126,19 @@ TOOL_SPECS: list[ToolSpec] = [
              {"item_id": _INT, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"]),
     ToolSpec("create_item", "create_or_update_item", "write", "create item", "pipelines",
              "Create a CRM item in a pipeline (by slug) for this conversation's contact; their phone is added automatically. "
-             "Omit stage to use the pipeline's starting stage. Setting type_id also needs the set item type tool.",
+             "Omit stage to use the pipeline's starting stage. type_id is one of that pipeline's types.",
              {"pipeline": _STR, "name": _STR, "email": _STR, "branch_id": _INT, "stage": _STR,
               "type_id": _INT, "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]},
-              "profile_id": _INT, "source": _STR},
+              "profile_id": _INT},
              ["pipeline", "name"]),
     ToolSpec("update_item", "create_or_update_item", "write", "update item", "pipelines",
-             "Update fields on an existing CRM item (not its stage or type).",
-             {"pipeline": _STR, "item_id": _INT, "name": _STR, "email": _STR, "branch_id": _INT,
+             "Update fields on an existing CRM item, including its type (not its stage).",
+             {"pipeline": _STR, "item_id": _INT, "name": _STR, "email": _STR, "branch_id": _INT, "type_id": _INT,
               "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]}, "profile_id": _INT},
              ["pipeline", "item_id"]),
     ToolSpec("move_stage", "move_stage_or_pipeline", "write", "move stage", "pipelines",
              "Move a CRM item to another stage (slug) of the same pipeline.",
              {"pipeline": _STR, "item_id": _INT, "stage": _STR, "note": _STR}, ["pipeline", "item_id", "stage"]),
-    ToolSpec("set_item_type", "set_item_type", "write", "set item type", "pipelines",
-             "Set a CRM item's type (id from the pipeline's types).",
-             {"pipeline": _STR, "item_id": _INT, "type_id": _INT}, ["pipeline", "item_id", "type_id"]),
     ToolSpec("create_student", "create_or_update_profile", "write", "create student profile", "tools",
              "Create a student profile for this request's item (item_id; create or choose the item first). "
              "status is usually 'prospective' for a new enquiry.",
@@ -160,13 +157,13 @@ TOOL_SPECS: list[ToolSpec] = [
              ["item_id", "student_id", "branch_id", "start_time"]),
 ]
 TOOLS_BY_NAME = {spec.name: spec for spec in TOOL_SPECS}
+WHATSAPP_SOURCE = "whatsapp"
 
 # The arguments naming what a write acts on; a retried run repeating the same action reuses its Idempotency-Key.
 _WRITE_TARGET_ARGS: dict[str, tuple[str, ...]] = {
     "create_item": ("pipeline",),
     "update_item": ("item_id",),
     "move_stage": ("item_id", "stage"),
-    "set_item_type": ("item_id", "type_id"),
     "add_comment": ("item_id",),
     "create_follow_up": ("item_id",),
     "flag_attention_needed": ("item_id", "reason_code"),
@@ -457,7 +454,8 @@ class _ToolRunner:
                     return "POST", "/attention", pick("reason_code", "reason")
                 return "POST", f"/items/{int(a['item_id'])}/attention", pick("reason_code", "reason")
             case "create_item":
-                body = pick("name", "email", "branch_id", "type_id", "summary", "priority", "profile_id", "source")
+                # The chat is on WhatsApp, so the item's source is WhatsApp, not the model's choice; Laravel leaves it empty if the school lacks it.
+                body = {**pick("name", "email", "branch_id", "type_id", "summary", "priority", "profile_id"), "source": WHATSAPP_SOURCE}
                 if a.get("stage"):
                     body["status"] = a["stage"]
                 # Laravel sets the phone from the contact header; the number's branch fills in a missing branch.
@@ -465,13 +463,11 @@ class _ToolRunner:
                     body["branch_id"] = self.run.branch_id
                 return "POST", f"/pipelines/{a['pipeline']}/items", body
             case "update_item":
-                body = pick("name", "email", "branch_id", "summary", "priority", "profile_id")
+                body = pick("name", "email", "branch_id", "type_id", "summary", "priority", "profile_id")
                 return "PATCH", f"/pipelines/{a['pipeline']}/items/{int(a['item_id'])}", body
             case "move_stage":
                 body = {"status": a["stage"], **pick("note")}
                 return "PATCH", f"/pipelines/{a['pipeline']}/items/{int(a['item_id'])}", body
-            case "set_item_type":
-                return "PATCH", f"/pipelines/{a['pipeline']}/items/{int(a['item_id'])}", {"type_id": int(a["type_id"])}
             case "create_student":
                 body = pick("item_id", "first_name", "last_name", "status", "phone_number", "email", "school", "dob")
                 body["branch"] = a.get("branch_id") or self.run.branch_id
