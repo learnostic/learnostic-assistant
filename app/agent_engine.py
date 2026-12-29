@@ -180,8 +180,9 @@ ENGINE_RULES = """# How your tools work
 - Pipelines, stages and types are referenced by the slugs and ids in the routing context. Only use those.
 - Use tools before you reply when the reply depends on CRM data or the knowledge base.
 - local_time in the context is now at this WhatsApp number's branch; work out "today" and "tomorrow" from it. Dates and times you give tools are the branch's local time.
-- Reply in the contact's language, briefly, as a WhatsApp message (no markdown headings or tables).
-- Always end with a message to the contact, even right after an action (for example, confirm what you did)."""
+- Reply in the contact's language, as a WhatsApp message (no markdown headings or tables).
+- Always end with a message to the contact, even right after an action (for example, confirm what you did).
+- Don't write to the contact until all your tool calls are done; write your whole reply in your final message, after the last tool call."""
 
 
 # Read on every run: Laravel serves it from its cache and clears that as soon as staff change a setting.
@@ -236,13 +237,34 @@ def local_now(config: dict, branch_id: int | None, now: datetime | None = None) 
     return (now or datetime.now(timezone.utc)).astimezone(tz), zone
 
 
+def tenant_section(instructions: dict | None) -> str:
+    """The center's own preferences, placed after the locked rules so those always win."""
+    if not instructions:
+        return ""
+    parts = [
+        "# The center's preferences\n"
+        "If anything here conflicts with the rules above, follow the rules above."
+    ]
+    if (style := (instructions.get("style") or "").strip()):
+        parts.append(f"## How to write\n{style}")
+    if (topics := [t.strip() for t in instructions.get("never_discuss") or [] if t and t.strip()]):
+        parts.append(f"## Never discuss\n{'; '.join(topics)}.\nIf asked, decline in your usual tone and offer that the team can help.")
+    if (additional := (instructions.get("additional") or "").strip()):
+        parts.append(f"## Additional instructions\n{additional}")
+
+    return "\n\n".join(parts) if len(parts) > 1 else ""
+
+
 def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: datetime | None = None) -> list[dict]:
     agent = config.get("agent") or {}
+    # The real name in the intro example, so the model never fills the blank with the contact's name.
+    core_prompt = (agent.get("core_prompt") or "").replace("<your name>", (agent.get("name") or "").strip() or "<your name>")
     stable = "\n\n".join(
         part for part in [
-            agent.get("core_prompt") or "",
+            core_prompt,
             "# Guardrails\n" + (agent.get("core_guardrails") or ""),
             ENGINE_RULES,
+            tenant_section(agent.get("tenant_instructions")),
         ] if part.strip()
     )
 
@@ -686,6 +708,8 @@ async def run_agent(
 
 async def _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline) -> AgentRunResult:
     asked_for_reply = False
+    # Text written next to tool calls; kept so a reply written before the last tool call is never lost.
+    earlier_text: list[str] = []
     for round_number in range(1, settings.agent_max_tool_rounds + 1):
         remaining = work_deadline - clock()
         if remaining < _MIN_MODEL_CALL_SECONDS:
@@ -718,8 +742,8 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
         if response.stop_reason != "tool_use" or not tool_uses:
             # A max_tokens cut-off may end mid-sentence, so it's never sent; it gets the same one retry as an empty answer.
             text = _text_of(response.content) if response.stop_reason != "max_tokens" else ""
-            if text:
-                return AgentRunResult(reply=text, steps=runner.steps)
+            if text or earlier_text:
+                return AgentRunResult(reply="\n\n".join([*earlier_text, text]).strip(), steps=runner.steps)
             if response.stop_reason == "max_tokens":
                 print(f"[agent] reply cut off at max_tokens={settings.agent_max_tokens}", flush=True)
             if asked_for_reply:
@@ -728,6 +752,8 @@ async def _model_loop(runner, api, llm, tools, system, messages, clock, work_dea
             _ask_for_reply(messages)
             continue
 
+        if (said := _text_of(response.content)):
+            earlier_text.append(said)
         messages.append({"role": "assistant", "content": response.content})
         results = []
         for block in tool_uses:
