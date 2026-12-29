@@ -245,6 +245,35 @@ def test_the_context_adds_a_business_name_only_when_one_is_sent():
     assert "Your name is Sage.\n" in context and "assistant of" not in context and "isn't known" not in context
 
 
+def test_the_centers_preferences_come_after_the_locked_rules():
+    instructions = {"style": "Be warm.\nReply in 2-4 sentences.", "never_discuss": ["Competitors", " Staff salaries "], "additional": "Mention the summer camp."}
+    config = {**CONFIG, "agent": {**CONFIG["agent"], "tenant_instructions": instructions}}
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi(config=config))
+    stable = llm.requests[0]["system"][0]["text"]
+
+    assert stable.index("# How your tools work") < stable.index("# The center's preferences")
+    assert "follow the rules above" in stable
+    assert "## How to write\nBe warm.\nReply in 2-4 sentences." in stable
+    assert "## Never discuss\nCompetitors; Staff salaries." in stable
+    assert "## Additional instructions\nMention the summer camp." in stable
+    assert "briefly" not in stable
+
+
+def test_empty_preferences_are_left_out():
+    empty = {**CONFIG, "agent": {**CONFIG["agent"], "tenant_instructions": {"style": "Be warm.", "never_discuss": [], "additional": "  "}}}
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+    run(llm, FakeApi(config=empty))
+    stable = llm.requests[0]["system"][0]["text"]
+    assert "## How to write" in stable and "## Never discuss" not in stable and "## Additional instructions" not in stable
+
+    for missing in (None, {"style": "", "never_discuss": [], "additional": ""}):
+        config = {**CONFIG, "agent": {**CONFIG["agent"], "tenant_instructions": missing}}
+        llm = FakeLlm([response("end_turn", text("Hi"))])
+        run(llm, FakeApi(config=config))
+        assert "The center's preferences" not in llm.requests[0]["system"][0]["text"]
+
+
 def test_the_context_carries_the_contacts_whatsapp_name():
     llm = FakeLlm([response("end_turn", text("Hi"))])
     run(llm, FakeApi(), contact_name="  Avery Novak ")
@@ -933,3 +962,29 @@ def test_the_load_test_model_creates_the_lead_then_replies(monkeypatch):
     write = next(c for c in api.calls if c[0] == "write")
     assert (write[2], write[3]["name"]) == ("/pipelines/enquiries/items", "Avery")
     assert "load test reply" in result.reply
+
+
+def test_the_intro_example_carries_the_agents_real_name():
+    config = {"agent": {"name": "Sage", "core_prompt": 'Say "Hi, I\'m <your name> from Tutoring Club".', "core_guardrails": "x"}}
+    run = AgentRunInput(tenant_domain="t", tenant_id=1, agent_key="k", messages=[])
+    stable = agent_engine.build_system(config, None, run)[0]["text"]
+    assert "Hi, I'm Sage from Tutoring Club" in stable and "<your name>" not in stable
+
+
+def test_a_reply_written_next_to_a_tool_call_is_kept():
+    llm = FakeLlm([
+        response("tool_use", text("Hi Sarah, I'm Sage."), tool_use("get_item_info", {"item_id": 5}, "r1")),
+        response("end_turn", text("Anything else?")),
+    ])
+
+    assert run(llm, FakeApi()).reply == "Hi Sarah, I'm Sage.\n\nAnything else?"
+
+
+def test_an_empty_last_turn_sends_the_earlier_reply_without_asking_again():
+    llm = FakeLlm([
+        response("tool_use", text("Hi Sarah, I'm Sage."), tool_use("get_item_info", {"item_id": 5}, "r1")),
+        response("end_turn"),
+    ])
+
+    assert run(llm, FakeApi()).reply == "Hi Sarah, I'm Sage."
+    assert len(llm.requests) == 2
