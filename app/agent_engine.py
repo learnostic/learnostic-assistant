@@ -1,7 +1,9 @@
 """One agent runner for the Test agent chat (test_mode) and, later, WhatsApp: config, lookup, prompt, tool loop, steps."""
 
+import copy
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -81,7 +83,8 @@ class ToolSpec:
             "description": self.description,
             "input_schema": {
                 "type": "object",
-                "properties": self.properties,
+                # A copy per call, so one run's additions (like reason codes) never reach TOOL_SPECS or another run.
+                "properties": copy.deepcopy(self.properties),
                 "required": self.required,
                 "additionalProperties": False,
             },
@@ -90,6 +93,11 @@ class ToolSpec:
 
 _STR = {"type": "string"}
 _INT = {"type": "integer"}
+_ITEM = {"type": "string", "description": "The item's label, like item_1."}
+_STUDENT = {"type": "string", "description": "The student's label, like student_1."}
+_PARENT = {"type": "string", "description": "The parent's label, like parent_1."}
+_ASSESSMENT = {"type": "string", "description": "The assessment's label, like assessment_1."}
+_SUBJECTS = {"type": "array", "items": {"type": "integer"}, "description": "Subject ids from the context's subjects."}
 
 LOOK_UP_CONTACT = "look_up_contact"
 SEND_WELCOME_TEMPLATE = "send_welcome_template"
@@ -101,11 +109,11 @@ TOOL_SPECS: list[ToolSpec] = [
              {}, []),
     ToolSpec("get_item_info", "get_item_info", "read", "read item", "tools",
              "Read one CRM item: stage, type, summary, assignee, recent comments, and its pipeline's stages and types.",
-             {"item_id": _INT}, ["item_id"]),
+             {"item_id": _ITEM}, ["item_id"]),
     ToolSpec("get_student_info", "get_student_info", "read", "read student", "tools",
-             "Read a student's profile, branches, level and upcoming lessons.", {"student_id": _INT}, ["student_id"]),
+             "Read a student's profile, branches, level and upcoming lessons.", {"student_id": _STUDENT}, ["student_id"]),
     ToolSpec("get_parent_info", "get_parent_info", "read", "read parent", "tools",
-             "Read a parent's contact details and linked students.", {"parent_id": _INT}, ["parent_id"]),
+             "Read a parent's contact details and linked students.", {"parent_id": _PARENT}, ["parent_id"]),
     ToolSpec("get_branches", "get_branches", "read", "read branches", "tools",
              "List the branches with location and opening hours.", {}, []),
     ToolSpec("search_knowledge_base", "search_knowledge_base", "read", "search knowledge base", "knowledge_base",
@@ -116,45 +124,50 @@ TOOL_SPECS: list[ToolSpec] = [
              "The result shows the message they received.",
              {}, []),
     ToolSpec("add_comment", "add_comment", "write", "add comment", "tools",
-             "Add a note to a CRM item for staff.", {"item_id": _INT, "body": _STR}, ["item_id", "body"]),
+             "Add a note to a CRM item for staff.", {"item_id": _ITEM, "body": _STR}, ["item_id", "body"]),
     ToolSpec("create_follow_up", "create_follow_up", "write", "create follow-up", "tools",
              "Schedule a staff follow-up on a CRM item. due_date as 'YYYY-MM-DD HH:MM'. type is an optional follow-up type slug.",
-             {"item_id": _INT, "note": _STR, "due_date": _STR, "type": _STR}, ["item_id", "note", "due_date"]),
+             {"item_id": _ITEM, "note": _STR, "due_date": _STR, "type": _STR}, ["item_id", "note", "due_date"]),
     ToolSpec("flag_attention_needed", "flag_attention_needed", "write", "flag for attention", "tools",
              "Ask staff to look at this contact: a reason_code and a short reason. Give item_id when you know which item it's about; "
              "leave it out when it's unclear, and it goes on the contact's most recent open item.",
-             {"item_id": _INT, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"]),
+             {"item_id": _ITEM, "reason_code": _STR, "reason": _STR}, ["reason_code", "reason"]),
     ToolSpec("create_item", "create_or_update_item", "write", "create item", "pipelines",
              "Create a CRM item in a pipeline (by slug) for this conversation's contact; their phone is added automatically. "
              "Omit stage to use the pipeline's starting stage. type_id is one of that pipeline's types.",
              {"pipeline": _STR, "name": _STR, "email": _STR, "branch_id": _INT, "stage": _STR,
               "type_id": _INT, "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]},
-              "profile_id": _INT},
+              "profile_id": _STUDENT},
              ["pipeline", "name"]),
     ToolSpec("update_item", "create_or_update_item", "write", "update item", "pipelines",
              "Update fields on an existing CRM item, including its type (not its stage).",
-             {"pipeline": _STR, "item_id": _INT, "name": _STR, "email": _STR, "branch_id": _INT, "type_id": _INT,
-              "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]}, "profile_id": _INT},
+             {"pipeline": _STR, "item_id": _ITEM, "name": _STR, "email": _STR, "branch_id": _INT, "type_id": _INT,
+              "summary": _STR, "priority": {"type": "string", "enum": ["low", "medium", "high"]}, "profile_id": _STUDENT},
              ["pipeline", "item_id"]),
     ToolSpec("move_stage", "move_stage_or_pipeline", "write", "move stage", "pipelines",
              "Move a CRM item to another stage (slug) of the same pipeline.",
-             {"pipeline": _STR, "item_id": _INT, "stage": _STR, "note": _STR}, ["pipeline", "item_id", "stage"]),
+             {"pipeline": _STR, "item_id": _ITEM, "stage": _STR, "note": _STR}, ["pipeline", "item_id", "stage"]),
     ToolSpec("create_student", "create_or_update_profile", "write", "create student profile", "tools",
              "Create a student profile for this request's item (item_id; create or choose the item first). "
              "status is usually 'prospective' for a new enquiry.",
-             {"item_id": _INT, "first_name": _STR, "last_name": _STR, "status": {"type": "string", "enum": ["prospective", "active", "inactive", "pause"]},
+             {"item_id": _ITEM, "first_name": _STR, "last_name": _STR, "status": {"type": "string", "enum": ["prospective", "active", "inactive", "pause"]},
               "branch_id": _INT, "phone_number": _STR, "email": _STR, "school": _STR, "dob": _STR},
              ["item_id", "first_name", "last_name", "status", "branch_id"]),
     ToolSpec("create_parent", "create_or_update_profile", "write", "create parent profile", "tools",
              "Create a parent profile for this request's item (item_id; create or choose the item first), "
              "optionally linked to a student (relationship id required when linked).",
-             {"item_id": _INT, "student_id": _INT, "first_name": _STR, "last_name": _STR, "relationship": _INT, "phone_number": _STR, "email": _STR},
+             {"item_id": _ITEM, "student_id": _STUDENT, "first_name": _STR, "last_name": _STR, "relationship": _INT, "phone_number": _STR, "email": _STR},
              ["item_id", "first_name", "last_name"]),
     ToolSpec("book_assessment", "book_assessment", "write", "book assessment", "tools",
              "Book an assessment for a student at a branch, for this request's item (item_id; create or choose the item first). "
              "start_time as 'YYYY-MM-DD HH:MM:SS' in the branch's local time.",
-             {"item_id": _INT, "student_id": _INT, "branch_id": _INT, "start_time": _STR, "time_zone": _STR},
+             {"item_id": _ITEM, "student_id": _STUDENT, "branch_id": _INT, "start_time": _STR, "time_zone": _STR, "subject_ids": _SUBJECTS},
              ["item_id", "student_id", "branch_id", "start_time"]),
+    ToolSpec("update_assessment", "update_assessment", "write", "update assessment", "tools",
+             "Change an upcoming booked assessment (from upcoming_assessments) on that child's item: a new start_time "
+             "('YYYY-MM-DD HH:MM:SS', branch local time), branch_id or subject_ids. Send only what changes; subject_ids replaces the list.",
+             {"item_id": _ITEM, "assessment_id": _ASSESSMENT, "start_time": _STR, "branch_id": _INT, "time_zone": _STR, "subject_ids": _SUBJECTS},
+             ["item_id", "assessment_id"]),
 ]
 TOOLS_BY_NAME = {spec.name: spec for spec in TOOL_SPECS}
 WHATSAPP_SOURCE = "whatsapp"
@@ -170,12 +183,14 @@ _WRITE_TARGET_ARGS: dict[str, tuple[str, ...]] = {
     "create_student": ("item_id",),
     "create_parent": ("item_id", "student_id"),
     "book_assessment": ("item_id", "student_id"),
+    "update_assessment": ("item_id", "assessment_id"),
 }
 
 # Mechanics the model needs regardless of the agent's own prompt.
 ENGINE_RULES = """# How your tools work
-- Tool results are the CRM's real answers. A result with "error" means the action did not happen; read the message and adapt (for example, use the existing item it names instead of creating another).
-- Never invent ids, prices, dates or availability. Only use ids that came from a tool result or the context below.
+- Tool results are the CRM's real answers. A result with "error" means the action did not happen; read the message and adapt.
+- Items, students and parents are named by labels like item_1, student_1 and parent_1. Use only labels from the context or a tool result, and never show them to the contact.
+- Never invent ids, prices, dates or availability. Only use branch and type ids from the context or a tool result.
 - You can only see and change this contact's own records. If the CRM says a record doesn't belong to them, apologise and offer to have the team help.
 - Pipelines, stages and types are referenced by the slugs and ids in the routing context. Only use those.
 - Use tools before you reply when the reply depends on CRM data or the knowledge base.
@@ -281,6 +296,9 @@ def build_system(config: dict, lookup: dict | None, run: AgentRunInput, now: dat
         "pipelines": routing.get("pipelines", []),
         "whatsapp_number_branch_id": run.branch_id,
     }
+    # Subjects only matter when the agent can book or move an assessment.
+    if {"book_assessment", "update_assessment"} & set(config.get("effective_tools") or []):
+        context["subjects"] = config.get("subjects") or []
     if run.contact_phone and LOOK_UP_CONTACT not in (config.get("effective_tools") or []):
         contact = {"phone_number": run.contact_phone, "lookup": None}
         scenario = "unknown contact (you have no access to contact records)"
@@ -324,6 +342,83 @@ def trim_history(messages: list[dict]) -> list[dict]:
     return clean
 
 
+# Arguments and result keys that name a contact's record; the model sees a label in their place.
+_RECORD_KEYS = {
+    "item_id": "item", "student_id": "student", "parent_id": "parent", "profile_id": "student", "assessment_id": "assessment",
+}
+# The record an object's "id" belongs to, by the key holding it.
+_RECORD_PARENTS = {
+    "items": "item", "item": "item",
+    "students": "student", "student": "student", "profile": "student",
+    "parents": "parent", "parent": "parent", "relative": "parent",
+    "upcoming_assessments": "assessment", "assessments": "assessment",
+}
+# Shared settings the model passes back (branch_id, type_id), not anyone's records.
+_SHARED_PARENTS = {"branches", "branch", "types", "type", "subjects"}
+_SHARED_KEYS = {"branch_id", "type_id"}
+# The record a tool's result is about.
+_RESULT_KINDS = {
+    "get_item_info": "item", "create_item": "item", "update_item": "item", "move_stage": "item",
+    "get_student_info": "student", "create_student": "student",
+    "get_parent_info": "parent", "create_parent": "parent",
+    "book_assessment": "assessment", "update_assessment": "assessment",
+}
+
+
+class RecordLabels:
+    """Real record ids stay in code; the model only sees labels like item_1, so it can't name a record it wasn't shown."""
+
+    def __init__(self) -> None:
+        self._labels: dict[tuple[str, int], str] = {}
+        self._ids: dict[str, int] = {}
+
+    def label(self, kind: str, record_id: int) -> str:
+        key = (kind, record_id)
+        if key not in self._labels:
+            label = f"{kind}_{sum(1 for k, _ in self._labels if k == kind) + 1}"
+            self._labels[key] = label
+            self._ids[label] = record_id
+        return self._labels[key]
+
+    def resolve(self, args: dict) -> tuple[dict, str | None]:
+        """The args with labels swapped for real ids, or an error naming the first unknown label."""
+        real = dict(args)
+        for key, kind in _RECORD_KEYS.items():
+            value = args.get(key)
+            if value in (None, ""):
+                real.pop(key, None)
+                continue
+            record_id = self._ids.get(value) if isinstance(value, str) and value.startswith(f"{kind}_") else None
+            if record_id is None:
+                return args, f"Unknown {kind} {value!r}. Use a {kind} label (like {kind}_1) from the context or a tool result."
+            real[key] = record_id
+        return real, None
+
+    def mask(self, value: Any, kind: str | None = None, parent: str | None = None) -> Any:
+        """A copy with record ids as labels; other people's and internal ids are dropped."""
+        if isinstance(value, list):
+            return [self.mask(v, kind, parent) for v in value]
+        if not isinstance(value, dict):
+            return value
+        kind = _RECORD_PARENTS.get(parent or "", kind if parent in (None, "data") else None)
+        out = {}
+        for key, v in value.items():
+            if key == "id" or key.endswith("_id"):
+                if not isinstance(v, int) or isinstance(v, bool):
+                    if v is not None:
+                        out[key] = v
+                    continue
+                if key == "id" and kind:
+                    out[key] = self.label(kind, v)
+                elif key in _RECORD_KEYS:
+                    out[key] = self.label(_RECORD_KEYS[key], v)
+                elif key in _SHARED_KEYS or (key == "id" and parent in _SHARED_PARENTS):
+                    out[key] = v
+                continue
+            out[key] = self.mask(v, kind, key)
+        return out
+
+
 class _ToolRunner:
     def __init__(self, api: AgentApi, config: dict, run: AgentRunInput, kb_search: Callable[..., Awaitable[list[str]]]):
         self.api = api
@@ -336,10 +431,30 @@ class _ToolRunner:
         self.steps: list[dict] = []
         # Test mode: items "created" by a dry run get negative placeholder ids so follow-up writes can be simulated too.
         self.simulated_items: dict[int, dict] = {}
+        # Test mode: students and parents a dry run "created", keyed by kind and placeholder id.
+        self.simulated_people: dict[tuple[str, int], dict] = {}
         # An item this run is about (from the lookup, a tool call, or a create); flagged if the run has to hand over.
         self.known_item_id: int | None = None
+        self.labels = RecordLabels()
 
     async def execute(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
+        """A model's tool call: its labels become real ids, and the result's ids become labels."""
+        real, unknown = self.labels.resolve(args)
+        if unknown:
+            return json.dumps({"error": unknown}), True
+        content, is_error = await self.execute_real(spec, real)
+        try:
+            body = json.loads(content)
+        except ValueError:
+            # Never pass unparsed text on, as it could hold real ids.
+            return json.dumps({"error": "The CRM's answer couldn't be read."}), True
+        masked = self.labels.mask(body, _RESULT_KINDS.get(spec.name))
+        if isinstance(masked, dict) and isinstance(masked.get("error"), str):
+            # Check later: every "#123" is treated as an item, so a future "Student #5" error would get an item label.
+            masked["error"] = re.sub(r"#(\d+)", lambda m: self.labels.label("item", int(m.group(1))), masked["error"])
+        return json.dumps(masked, ensure_ascii=False, default=str)[:_TOOL_RESULT_MAX_CHARS], is_error
+
+    async def execute_real(self, spec: ToolSpec, args: dict) -> tuple[str, bool]:
         try:
             if spec.name == "search_knowledge_base":
                 content, is_error = await self._search(args)
@@ -350,7 +465,7 @@ class _ToolRunner:
         except MpaClientError as exc:
             content, is_error = json.dumps({"error": str(exc)}), True
 
-        return content[:_TOOL_RESULT_MAX_CHARS], is_error
+        return content, is_error
 
     async def _search(self, args: dict) -> tuple[str, bool]:
         query = str(args.get("query", "")).strip()
@@ -399,6 +514,8 @@ class _ToolRunner:
             return json.dumps({"error": "No phone number is known for this conversation, so there's nothing to look up."}), True
         if isinstance(item_id, int) and item_id in self.simulated_items:
             return self._on_simulated_item(spec, args, item_id)
+        if (person := self._simulated_person(args)) is not None:
+            return self._on_simulated_person(spec, args, person)
 
         method, path, payload = self._route(spec, args)
 
@@ -431,6 +548,14 @@ class _ToolRunner:
             self.known_item_id = placeholder
             return json.dumps({"data": data}, ensure_ascii=False, default=str), False
 
+        # A dry run returns no id, so the new student or parent gets a placeholder the next steps can use.
+        if simulated and spec.name in ("create_student", "create_parent"):
+            kind = _RESULT_KINDS[spec.name]
+            placeholder = -len(self.simulated_people) - 1
+            data = {**((result.body.get("would") or {}).get("result") or {}), "id": placeholder}
+            self.simulated_people[(kind, placeholder)] = data
+            return json.dumps({"data": data}, ensure_ascii=False, default=str), False
+
         return self._result_content(result), not result.ok
 
     def _remember_item(self, item_id: Any, result: ApiResult) -> None:
@@ -449,6 +574,23 @@ class _ToolRunner:
         detail = self._detail(spec, args, ApiResult(200, {}))
         self._step("write", spec.tool_key, spec.label, spec.used_node, detail, simulated=True)
         return json.dumps({"data": {"item_id": item_id, "done": True}}), False
+
+    def _simulated_person(self, args: dict) -> dict | None:
+        for key in ("student_id", "profile_id", "parent_id"):
+            value = args.get(key)
+            if isinstance(value, int) and (_RECORD_KEYS[key], value) in self.simulated_people:
+                return self.simulated_people[(_RECORD_KEYS[key], value)]
+        return None
+
+    def _on_simulated_person(self, spec: ToolSpec, args: dict, person: dict) -> tuple[str, bool]:
+        """Same as a dry-run item: reads return the simulated profile, writes are reported as done."""
+        if spec.kind == "read":
+            self._step("read", spec.tool_key, spec.label, spec.used_node, None, simulated=False)
+            return json.dumps({"data": person}, ensure_ascii=False, default=str), False
+
+        self.write_count += 1
+        self._step("write", spec.tool_key, spec.label, spec.used_node, self._detail(spec, args, ApiResult(200, {})), simulated=True)
+        return json.dumps({"data": {"done": True}}), False
 
     def _route(self, spec: ToolSpec, a: dict) -> tuple[str, str, dict]:
         pick = lambda *keys: {k: a[k] for k in keys if a.get(k) not in (None, "")}  # noqa: E731
@@ -496,7 +638,15 @@ class _ToolRunner:
                 student = f"/{int(a['student_id'])}" if a.get("student_id") else ""
                 return "POST", f"/students{student}/relatives", pick("item_id", "first_name", "last_name", "relationship", "phone_number", "email")
             case "book_assessment":
-                return "POST", "/assessment-events", pick("item_id", "student_id", "branch_id", "start_time", "time_zone")
+                body = pick("item_id", "student_id", "branch_id", "start_time", "time_zone")
+                if a.get("subject_ids"):
+                    body["subject_id"] = a["subject_ids"]
+                return "POST", "/assessment-events", body
+            case "update_assessment":
+                body = pick("item_id", "branch_id", "start_time", "time_zone")
+                if a.get("subject_ids") is not None:
+                    body["subject_id"] = a["subject_ids"]
+                return "PATCH", f"/assessment-events/{int(a['assessment_id'])}", body
         raise ValueError(f"No route for tool {spec.name!r}")
 
     @staticmethod
@@ -528,6 +678,10 @@ class _ToolRunner:
                 return str(args.get("reason", ""))[:120]
             case "book_assessment":
                 return f"Student #{args.get('student_id')} · {args.get('start_time')}"
+            case "update_assessment":
+                changes = [args.get("start_time"), f"branch #{args['branch_id']}" if args.get("branch_id") else None,
+                           "subjects" if args.get("subject_ids") is not None else None]
+                return f"Assessment #{args.get('assessment_id')} → " + ", ".join(str(c) for c in changes if c)
             case "create_student" | "create_parent":
                 return f"{args.get('first_name', '')} {args.get('last_name', '')}".strip()
         return None
@@ -635,10 +789,10 @@ async def _hand_over(runner: "_ToolRunner", api: AgentApi, deadline: float, caus
     may_flag = spec.tool_key in (runner.config.get("effective_tools") or [])
 
     if may_flag and item_id is not None:
-        flagged = not (await runner.execute(spec, {"item_id": item_id, **args}))[1]
+        flagged = not (await runner.execute_real(spec, {"item_id": item_id, **args}))[1]
     # A refused item flag (deleted item, CRM error) falls back to the contact, so the hand-over is never lost.
     if may_flag and not flagged and runner.run.contact_phone:
-        flagged = not (await runner.execute(spec, args))[1]
+        flagged = not (await runner.execute_real(spec, args))[1]
 
     runner._step("read", cause, _HANDOVER_LABELS[cause], "tools", None, simulated=False)
     can_flag = item_id is not None or bool(runner.run.contact_phone)
@@ -698,7 +852,8 @@ async def run_agent(
 
     # The test chat shows the welcome as a simulated step.
     tools = available_tools(config, welcome_available=run.welcome_available or run.test_mode)
-    system = build_system(config, lookup, run)
+    # The model sees the lookup with labels in place of record ids.
+    system = build_system(config, runner.labels.mask(lookup) if lookup else lookup, run)
 
     result = await _model_loop(runner, api, llm, tools, system, messages, clock, work_deadline, deadline)
     agent = config.get("agent") or {}
