@@ -26,6 +26,16 @@ CONFIG = {
 }
 
 
+PHONE = "+971501234567"
+# The contact's records, shown to the model as item_1 (id 5), item_2 (id 41) and student_1 (id 3).
+KNOWN = {
+    "found": True,
+    "students": [{"id": 3, "name": "Sam Lee"}],
+    "parents": [],
+    "items": [{"id": 5, "name": "Ann", "stage": {"open": True}}, {"id": 41, "name": "Sam", "stage": {"open": True}}],
+}
+
+
 class FakeApi:
     tenant_domain = "tutoring-club"
     agent_key = "sales-agent"
@@ -93,15 +103,15 @@ def run(llm, api, **overrides):
 
 
 def test_test_mode_writes_are_dry_runs_with_one_idempotency_key_each():
-    api = FakeApi()
+    api = FakeApi(lookup=KNOWN)
     llm = FakeLlm([
         response("tool_use", tool_use("create_item", {"pipeline": "leads", "name": "Ann", "stage": "new"}, "t1"),
-                 tool_use("add_comment", {"item_id": 5, "body": "Asked about maths"}, "t2")),
-        response("tool_use", tool_use("get_item_info", {"item_id": 5}, "t3")),
+                 tool_use("add_comment", {"item_id": "item_1", "body": "Asked about maths"}, "t2")),
+        response("tool_use", tool_use("get_item_info", {"item_id": "item_1"}, "t3")),
         response("end_turn", text("Done.")),
     ])
 
-    run(llm, api)
+    run(llm, api, contact_phone=PHONE)
 
     writes = [c for c in api.calls if c[0] == "write"]
     assert [w[5] for w in writes] == [True, True]
@@ -112,23 +122,23 @@ def test_test_mode_writes_are_dry_runs_with_one_idempotency_key_each():
 
 
 def test_live_mode_writes_are_not_dry_runs():
-    api = FakeApi(writes=[ApiResult(201, {"data": {"id": 9}})])
-    llm = FakeLlm([response("tool_use", tool_use("add_comment", {"item_id": 5, "body": "x"}, "t1")), response("end_turn", text("ok"))])
+    api = FakeApi(writes=[ApiResult(201, {"data": {"id": 9}})], lookup=KNOWN)
+    llm = FakeLlm([response("tool_use", tool_use("add_comment", {"item_id": "item_1", "body": "x"}, "t1")), response("end_turn", text("ok"))])
 
-    result = run(llm, api, test_mode=False)
+    result = run(llm, api, test_mode=False, contact_phone=PHONE)
 
     assert [c[5] for c in api.calls if c[0] == "write"] == [False]
     assert result.steps[-1]["simulated"] is False
 
 
 def test_tool_mapping_to_laravel_routes():
-    api = FakeApi()
+    api = FakeApi(lookup=KNOWN)
     llm = FakeLlm([
         response("tool_use",
                  tool_use("create_item", {"pipeline": "leads", "name": "Ann", "stage": "contacted", "type_id": 3, "source": "instagram"}, "a"),
-                 tool_use("move_stage", {"pipeline": "leads", "item_id": 5, "stage": "won", "note": "Enrolled"}, "b"),
-                 tool_use("update_item", {"pipeline": "leads", "item_id": 5, "type_id": 4}, "c"),
-                 tool_use("flag_attention_needed", {"item_id": 5, "reason": "Upset parent"}, "d")),
+                 tool_use("move_stage", {"pipeline": "leads", "item_id": "item_1", "stage": "won", "note": "Enrolled"}, "b"),
+                 tool_use("update_item", {"pipeline": "leads", "item_id": "item_1", "type_id": 4}, "c"),
+                 tool_use("flag_attention_needed", {"item_id": "item_1", "reason": "Upset parent"}, "d")),
         response("end_turn", text("ok")),
     ])
 
@@ -373,7 +383,7 @@ def test_dry_run_result_reaches_the_model_as_a_real_result():
     run(llm, api)
 
     content = json.loads(llm.requests[1]["messages"][-1]["content"][0]["content"])
-    assert content == {"data": {"name": "Ann", "id": -1}}
+    assert content == {"data": {"name": "Ann", "id": "item_1"}}
 
 
 def test_the_whole_history_is_kept_and_starts_with_a_user_message():
@@ -409,14 +419,14 @@ def test_test_mode_simulates_follow_up_writes_on_a_dry_run_item():
     api = FakeApi()
     llm = FakeLlm([
         response("tool_use", tool_use("create_item", {"pipeline": "leads", "name": "Ann"}, "a")),
-        response("tool_use", tool_use("flag_attention_needed", {"item_id": -1, "reason": "No KB answer"}, "b")),
+        response("tool_use", tool_use("flag_attention_needed", {"item_id": "item_1", "reason": "No KB answer"}, "b")),
         response("end_turn", text("ok")),
     ])
 
     result = run(llm, api)
 
     created = json.loads(llm.requests[1]["messages"][-1]["content"][0]["content"])
-    assert created["data"]["id"] == -1
+    assert created["data"]["id"] == "item_1"
     assert [c[2] for c in api.calls if c[0] == "write"] == ["/pipelines/leads/items"]
     assert result.steps[-1] == {"type": "write", "tool": "flag_attention_needed", "label": "flag for attention",
                                 "simulated": True, "used_node": "tools", "detail": "No KB answer"}
@@ -668,8 +678,8 @@ def test_booking_and_profile_tools_require_an_item(tool):
 
 def test_item_first_action_passes_the_item():
     config = {**CONFIG, "effective_tools": [*CONFIG["effective_tools"], "create_or_update_profile"]}
-    api = FakeApi(config=config, writes=[ApiResult(201, {"data": {"id": 5}}), ApiResult(201, {"data": {}})])
-    args = {"item_id": 41, "first_name": "Sam", "last_name": "Lee", "status": "prospective", "branch_id": 2}
+    api = FakeApi(config=config, writes=[ApiResult(201, {"data": {"id": 5}}), ApiResult(201, {"data": {}})], lookup=KNOWN)
+    args = {"item_id": "item_2", "first_name": "Sam", "last_name": "Lee", "status": "prospective", "branch_id": 2}
     llm = FakeLlm([response("tool_use", tool_use("create_student", args, "a")), response("end_turn", text("Done"))])
 
     run(llm, api, contact_phone="+971501234567", test_mode=False, message_ref="m")
@@ -677,8 +687,6 @@ def test_item_first_action_passes_the_item():
     create = next(c for c in api.calls if c[0] == "write" and c[2] == "/students")
     assert create[3]["item_id"] == 41
 
-
-PHONE = "+971501234567"
 
 
 def _flags(api):
@@ -713,8 +721,8 @@ def test_empty_answer_twice_hands_over_as_agent_failed():
 
 def test_running_out_of_rounds_hands_over_as_agent_failed(monkeypatch):
     monkeypatch.setattr(agent_engine.settings, "agent_max_tool_rounds", 2)
-    api = FakeApi()
-    llm = FakeLlm([response("tool_use", tool_use("get_item_info", {"item_id": 5}, f"r{i}")) for i in range(2)])
+    api = FakeApi(lookup=KNOWN)
+    llm = FakeLlm([response("tool_use", tool_use("get_item_info", {"item_id": "item_1"}, f"r{i}")) for i in range(2)])
 
     result = run(llm, api, contact_phone=PHONE)
 
@@ -789,7 +797,7 @@ def test_hand_over_reports_when_no_flag_could_be_made():
 
 
 def _live_keys(llm_script):
-    api = FakeApi()
+    api = FakeApi(lookup=KNOWN)
     run(FakeLlm(llm_script), api, contact_phone=PHONE, test_mode=False, message_ref="wamid.7")
     return [c[4] for c in api.calls if c[0] == "write"]
 
@@ -798,8 +806,8 @@ def test_a_retried_run_reuses_the_same_idempotency_keys():
     def script(comment):
         return [
             response("tool_use", tool_use("create_item", {"pipeline": "leads", "name": "Ann"}, "a"),
-                     tool_use("add_comment", {"item_id": 5, "body": comment}, "b"),
-                     tool_use("add_comment", {"item_id": 5, "body": "second note"}, "c")),
+                     tool_use("add_comment", {"item_id": "item_1", "body": comment}, "b"),
+                     tool_use("add_comment", {"item_id": "item_1", "body": "second note"}, "c")),
             response("end_turn", text("Done")),
         ]
 
@@ -988,3 +996,130 @@ def test_an_empty_last_turn_sends_the_earlier_reply_without_asking_again():
 
     assert run(llm, FakeApi()).reply == "Hi Sarah, I'm Sage."
     assert len(llm.requests) == 2
+
+
+def test_the_model_sees_labels_never_record_ids():
+    lookup = {
+        "found": True,
+        "students": [{"id": 3, "name": "Sam Lee", "branches": [{"id": 2, "name": "Marina"}]}],
+        "parents": [{"id": 8, "name": "Ann Lee", "students": [{"id": 3, "name": "Sam Lee"}]}],
+        "items": [{"id": 5, "name": "Sam", "profile_id": 3, "stage": {"open": True}}],
+    }
+    llm = FakeLlm([response("end_turn", text("Hi"))])
+
+    run(llm, FakeApi(lookup=lookup), contact_phone=PHONE)
+
+    context = json.loads(llm.requests[0]["system"][1]["text"].split("```json\n")[1].split("\n```")[0])
+    assert context["contact"]["lookup"] == {
+        "found": True,
+        "students": [{"id": "student_1", "name": "Sam Lee", "branches": [{"id": 2, "name": "Marina"}]}],
+        "parents": [{"id": "parent_1", "name": "Ann Lee", "students": [{"id": "student_1", "name": "Sam Lee"}]}],
+        "items": [{"id": "item_1", "name": "Sam", "profile_id": "student_1", "stage": {"open": True}}],
+    }
+
+
+def test_a_label_becomes_the_real_id_and_an_unknown_one_never_reaches_the_crm():
+    config = {**CONFIG, "effective_tools": [*CONFIG["effective_tools"], "book_assessment"]}
+    api = FakeApi(config=config, lookup=KNOWN, writes=[ApiResult(201, {"data": {"id": 77}})])
+    booking = {"item_id": "item_1", "student_id": "student_1", "branch_id": 2, "start_time": "2027-01-04 16:00:00"}
+    llm = FakeLlm([
+        response("tool_use", tool_use("book_assessment", {**booking, "student_id": 512}, "a"),
+                 tool_use("book_assessment", {**booking, "student_id": "student_9"}, "b"),
+                 tool_use("book_assessment", booking, "c")),
+        response("end_turn", text("Booked")),
+    ])
+
+    run(llm, api, contact_phone=PHONE, test_mode=False, message_ref="m")
+
+    writes = [c for c in api.calls if c[0] == "write"]
+    assert [(w[2], w[3]["item_id"], w[3]["student_id"]) for w in writes] == [("/assessment-events", 5, 3)]
+    results = llm.requests[1]["messages"][-1]["content"]
+    assert [r["is_error"] for r in results] == [True, True, False]
+    assert "Unknown student" in results[0]["content"]
+
+
+def test_results_keep_shared_ids_and_drop_internal_ones():
+    labels = agent_engine.RecordLabels()
+    student = {"data": {
+        "id": 3, "name": "Sam", "branches": [{"id": 2, "name": "Marina"}],
+        "upcoming_lessons": [{"id": 900, "title": "Maths"}], "lesson_teachers": [{"id": 14, "name": "Mr K"}],
+    }}
+
+    assert labels.mask(student, "student") == {"data": {
+        "id": "student_1", "name": "Sam", "branches": [{"id": 2, "name": "Marina"}],
+        "upcoming_lessons": [{"title": "Maths"}], "lesson_teachers": [{"name": "Mr K"}],
+    }}
+    assert labels.mask({"data": {"id": 31, "item_id": 5, "assigned_to_id": 4, "type_id": 6}}) == {
+        "data": {"item_id": "item_1", "type_id": 6},
+    }
+
+
+def test_an_item_named_in_a_crm_error_reaches_the_model_as_its_label():
+    message = "This contact already has an open item in Leads (#5). Open items aren't allowed to repeat in this pipeline."
+    api = FakeApi(lookup=KNOWN, writes=[ApiResult(422, {"message": message})])
+    llm = FakeLlm([response("tool_use", tool_use("create_item", {"pipeline": "leads", "name": "Ann"}, "a")),
+                   response("end_turn", text("ok"))])
+
+    run(llm, api, contact_phone=PHONE, test_mode=False)
+
+    error = json.loads(llm.requests[1]["messages"][-1]["content"][0]["content"])["error"]
+    assert "(item_1)" in error and "#5" not in error
+
+
+def test_test_mode_can_book_for_a_student_the_dry_run_created():
+    config = {**CONFIG, "effective_tools": [*CONFIG["effective_tools"], "create_or_update_profile", "book_assessment"]}
+    student = ApiResult(200, {"dry_run": True, "would": {"action": "create_student", "result": {"first_name": "Sam"}}})
+    api = FakeApi(config=config, lookup=KNOWN, writes=[student])
+    llm = FakeLlm([
+        response("tool_use", tool_use("create_student", {"item_id": "item_1", "first_name": "Sam", "last_name": "Lee",
+                                                         "status": "prospective", "branch_id": 2}, "a")),
+        response("tool_use", tool_use("book_assessment", {"item_id": "item_1", "student_id": "student_2", "branch_id": 2,
+                                                          "start_time": "2027-01-04 16:00:00"}, "b")),
+        response("end_turn", text("Booked")),
+    ])
+
+    result = run(llm, api, contact_phone=PHONE)
+
+    created = json.loads(llm.requests[1]["messages"][-1]["content"][0]["content"])
+    assert created == {"data": {"first_name": "Sam", "id": "student_2"}}
+    assert [c[2] for c in api.calls if c[0] == "write"] == ["/students"]
+    assert result.steps[-1]["tool"] == "book_assessment" and result.steps[-1]["simulated"] is True
+
+
+def test_update_assessment_uses_the_label_from_the_lookup():
+    config = {**CONFIG, "effective_tools": [*CONFIG["effective_tools"], "update_assessment"],
+              "subjects": [{"id": 4, "name": "Maths"}]}
+    lookup = {**KNOWN, "upcoming_assessments": [
+        {"id": 77, "student_id": 3, "student_name": "Sam Lee", "start": "2027-01-04 16:00", "branch": {"id": 2, "name": "Marina"}},
+    ]}
+    api = FakeApi(config=config, lookup=lookup, writes=[ApiResult(200, {"data": {"id": 77, "start": "2027-01-05 17:00"}})])
+    move = {"item_id": "item_1", "assessment_id": "assessment_1", "start_time": "2027-01-05 17:00:00", "subject_ids": [4]}
+    llm = FakeLlm([
+        response("tool_use", tool_use("update_assessment", {**move, "assessment_id": "assessment_2"}, "a"),
+                 tool_use("update_assessment", move, "b")),
+        response("end_turn", text("Moved")),
+    ])
+
+    result = run(llm, api, contact_phone=PHONE, test_mode=False, message_ref="m")
+
+    context = llm.requests[0]["system"][1]["text"]
+    assert '"id": "assessment_1"' in context and '"student_id": "student_1"' in context and '"id": 77' not in context
+    assert '"subjects": [{"id": 4, "name": "Maths"}]' in context
+    writes = [c for c in api.calls if c[0] == "write"]
+    assert [(w[1], w[2], w[3]) for w in writes] == [
+        ("PATCH", "/assessment-events/77", {"item_id": 5, "start_time": "2027-01-05 17:00:00", "subject_id": [4]}),
+    ]
+    results = llm.requests[1]["messages"][-1]["content"]
+    assert [r["is_error"] for r in results] == [True, False]
+    assert json.loads(results[1]["content"])["data"]["id"] == "assessment_1"
+    assert result.steps[-1]["detail"] == "Assessment #77 → 2027-01-05 17:00:00, subjects"
+
+
+def test_one_tenants_reason_codes_never_reach_another_tenants_tools():
+    spec = [TOOLS_BY_NAME["flag_attention_needed"]]
+
+    tool_definitions(spec, {"attention_reasons": [{"code": "tenant_a_reason", "name": "A"}]})
+    other = tool_definitions(spec, {"attention_reasons": []})
+
+    assert "enum" not in other[0]["input_schema"]["properties"]["reason_code"]
+    assert TOOLS_BY_NAME["flag_attention_needed"].properties["reason_code"] == {"type": "string"}
